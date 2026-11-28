@@ -1,4 +1,4 @@
-# @all-the-rest/email-mcp
+# @all-the.rest/email-mcp
 
 [![CI](https://github.com/all-the-rest/email-mcp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/all-the-rest/email-mcp/actions/workflows/ci.yml)
 
@@ -13,13 +13,13 @@ Veröffentlichung und Betrieb: siehe [`PUBLISHING.md`](PUBLISHING.md) für den O
 Node.js **>= 20** ist erforderlich. Für die meisten MCP-Clients ist keine lokale Installation nötig – der Client startet den Server direkt:
 
 ```sh
-npx -y @all-the-rest/email-mcp
+npx -y @all-the.rest/email-mcp
 ```
 
 Zum manuellen Ausprobieren (ohne Client) kann die Konfiguration über die Umgebungsvariable `EMAIL_MCP_CONFIG` gesetzt werden:
 
 ```sh
-EMAIL_MCP_CONFIG=/pfad/zu/config.json npx -y @all-the-rest/email-mcp
+EMAIL_MCP_CONFIG=/pfad/zu/config.json npx -y @all-the.rest/email-mcp
 ```
 
 Der Server kommuniziert ausschließlich über **stdin/stdout** (MCP stdio). Alle Logs und Audit-Zeilen gehen nach **stderr** und stören damit das Protokoll nicht.
@@ -44,7 +44,7 @@ Die Vorlage `config.example.json` verwendet diese Variablennamen: `WORK_IMAP_PAS
 **1Password CLI** (`op run` injiziert nur für die Laufzeit):
 
 ```sh
-op run --env-file=./.env -- npx -y @all-the-rest/email-mcp
+op run --env-file=./.env -- npx -y @all-the.rest/email-mcp
 ```
 
 **systemd credentials** – Unit-Ausschnitt, der die Secrets als Dateien bereitstellt und als ENV an den Server weitergibt:
@@ -54,7 +54,7 @@ op run --env-file=./.env -- npx -y @all-the-rest/email-mcp
 LoadCredential=WORK_IMAP_PASSWORD:/etc/email-mcp/work-imap-password
 LoadCredential=WORK_SMTP_PASSWORD:/etc/email-mcp/work-smtp-password
 Environment=EMAIL_MCP_CONFIG=/etc/email-mcp/config.json
-ExecStart=/usr/bin/sh -c 'export WORK_IMAP_PASSWORD="$(cat ${CREDENTIALS_DIRECTORY}/WORK_IMAP_PASSWORD)"; export WORK_SMTP_PASSWORD="$(cat ${CREDENTIALS_DIRECTORY}/WORK_SMTP_PASSWORD)"; exec npx -y @all-the-rest/email-mcp'
+ExecStart=/usr/bin/sh -c 'export WORK_IMAP_PASSWORD="$(cat ${CREDENTIALS_DIRECTORY}/WORK_IMAP_PASSWORD)"; export WORK_SMTP_PASSWORD="$(cat ${CREDENTIALS_DIRECTORY}/WORK_SMTP_PASSWORD)"; exec npx -y @all-the.rest/email-mcp'
 ```
 
 **direnv** (nur lokal, `.envrc` nicht committen):
@@ -68,7 +68,7 @@ Die Datei `.env*` ist in `.gitignore` ausgeschlossen. Gib Secrets niemals in Too
 
 ## Client-Konfiguration
 
-Alle Clients starten denselben stdio-Befehl: `npx -y @all-the-rest/email-mcp`. Die Secret-Werte werden über `env` injiziert, nicht in der Config-Datei gespeichert.
+Alle Clients starten denselben stdio-Befehl: `npx -y @all-the.rest/email-mcp`. Die Secret-Werte werden über `env` injiziert, nicht in der Config-Datei gespeichert.
 
 ### Claude Desktop
 
@@ -79,7 +79,7 @@ In `claude_desktop_config.json`:
   "mcpServers": {
     "email": {
       "command": "npx",
-      "args": ["-y", "@all-the-rest/email-mcp"],
+      "args": ["-y", "@all-the.rest/email-mcp"],
       "env": {
         "EMAIL_MCP_CONFIG": "/home/user/.config/email-mcp/config.json",
         "WORK_IMAP_PASSWORD": "...",
@@ -114,7 +114,7 @@ In `.vscode/mcp.json` (Secrets über `inputs` vom Typ `promptString` mit `passwo
     "email": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "@all-the-rest/email-mcp"],
+      "args": ["-y", "@all-the.rest/email-mcp"],
       "env": {
         "EMAIL_MCP_CONFIG": "${env:HOME}/.config/email-mcp/config.json",
         "WORK_IMAP_PASSWORD": "${input:work-imap-password}",
@@ -134,7 +134,7 @@ In `.cursor/mcp.json`, analog zu Claude Desktop:
   "mcpServers": {
     "email": {
       "command": "npx",
-      "args": ["-y", "@all-the-rest/email-mcp"],
+      "args": ["-y", "@all-the.rest/email-mcp"],
       "env": {
         "EMAIL_MCP_CONFIG": "/home/user/.config/email-mcp/config.json",
         "WORK_IMAP_PASSWORD": "...",
@@ -156,7 +156,7 @@ OpenCode v2 nutzt `mcp.servers` (nicht `mcp` direkt) und `{env:NAME}` für die S
     "servers": {
       "email": {
         "type": "local",
-        "command": ["npx", "-y", "@all-the-rest/email-mcp"],
+        "command": ["npx", "-y", "@all-the.rest/email-mcp"],
         "environment": {
           "EMAIL_MCP_CONFIG": "{env:EMAIL_MCP_CONFIG}",
           "WORK_IMAP_PASSWORD": "{env:WORK_IMAP_PASSWORD}",
@@ -171,7 +171,7 @@ OpenCode v2 nutzt `mcp.servers` (nicht `mcp` direkt) und `{env:NAME}` für die S
 Alternativ per CLI (die Umgebungsvariablen müssen im Environment des Aufrufs gesetzt sein):
 
 ```sh
-opencode mcp add email --env WORK_IMAP_PASSWORD=... -- npx -y @all-the-rest/email-mcp
+opencode mcp add email --env WORK_IMAP_PASSWORD=... -- npx -y @all-the.rest/email-mcp
 opencode mcp list
 ```
 
@@ -193,9 +193,9 @@ Die letzte passende Regel gewinnt. Wer Code Mode nicht einsetzen möchte, kann d
 ## MCP Inspector (Debuggen)
 
 ```sh
-npx @modelcontextprotocol/inspector npx @all-the-rest/email-mcp
+npx @modelcontextprotocol/inspector npx @all-the.rest/email-mcp
 # Für CI / Skripte:
-npx @modelcontextprotocol/inspector --cli npx @all-the-rest/email-mcp --method tools/list
+npx @modelcontextprotocol/inspector --cli npx @all-the.rest/email-mcp --method tools/list
 ```
 
 **Warnung:** Der Inspector speichert Secrets ohne Keychain **unverschlüsselt** in `~/.mcp-inspector/secrets.json`. Nur mit Test-Secrets verwenden und die Datei nach dem Debuggen entfernen.

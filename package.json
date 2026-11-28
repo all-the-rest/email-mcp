@@ -1,5 +1,5 @@
 {
-  "name": "@all-the-rest/email-mcp",
+  "name": "@all-the.rest/email-mcp",
   "version": "0.1.0",
   "description": "stdio-MCP-Server für beliebige IMAP-/SMTP-Postfächer mit Deny-by-default-Empfängerpolicy",
   "type": "module",
