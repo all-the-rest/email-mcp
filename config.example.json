@@ -1,0 +1,107 @@
+{
+  "_comment": "KEINE Secrets in dieser Datei! Hier stehen nur NAMEN von Umgebungsvariablen. Die Werte kommen aus dem Secret-Store (op run, systemd credentials, direnv, ...). Schluessel die mit _ beginnen sind Kommentare und werden ignoriert.",
+  "accounts": {
+    "work": {
+      "imap": {
+        "host": "imap.example.com",
+        "port": 993,
+        "secure": true,
+        "auth": {
+          "method": "password",
+          "user": "user@example.com",
+          "passwordEnv": "WORK_IMAP_PASSWORD"
+        }
+      },
+      "smtp": {
+        "host": "smtp.example.com",
+        "port": 465,
+        "secure": true,
+        "auth": {
+          "method": "password",
+          "user": "user@example.com",
+          "passwordEnv": "WORK_SMTP_PASSWORD"
+        }
+      },
+      "draftsFolder": "Drafts",
+      "sentFolder": "Sent",
+      "allowDelete": false
+    },
+    "personal-oauth": {
+      "imap": {
+        "host": "imap.example.net",
+        "port": 993,
+        "secure": true,
+        "auth": {
+          "method": "oauth2",
+          "user": "me@example.net",
+          "accessTokenEnv": "PERSONAL_IMAP_ACCESS_TOKEN"
+        }
+      },
+      "smtp": {
+        "host": "smtp.example.net",
+        "port": 465,
+        "secure": true,
+        "auth": {
+          "method": "oauth2",
+          "user": "me@example.net",
+          "accessTokenEnv": "PERSONAL_SMTP_ACCESS_TOKEN"
+        }
+      },
+      "_comment": "Statische OAuth2-Tokens muessen vom Secret-Store kommen und dort aktualisiert werden.",
+      "allowDelete": false
+    },
+    "shared-refresh": {
+      "imap": {
+        "host": "outlook.office365.com",
+        "port": 993,
+        "secure": true,
+        "auth": {
+          "method": "oauth2",
+          "user": "shared@example.org",
+          "refreshTokenEnv": "SHARED_REFRESH_TOKEN",
+          "clientId": "00000000-0000-0000-0000-000000000000",
+          "clientSecretEnv": "SHARED_CLIENT_SECRET",
+          "tokenUrl": "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+          "scope": "https://outlook.office.com/IMAP.AccessAsUser.All offline_access"
+        }
+      },
+      "smtp": {
+        "host": "smtp.office365.com",
+        "port": 587,
+        "secure": false,
+        "auth": {
+          "method": "oauth2",
+          "user": "shared@example.org",
+          "refreshTokenEnv": "SHARED_REFRESH_TOKEN",
+          "clientId": "00000000-0000-0000-0000-000000000000",
+          "clientSecretEnv": "SHARED_CLIENT_SECRET",
+          "tokenUrl": "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+          "scope": "https://outlook.office.com/SMTP.Send offline_access"
+        }
+      },
+      "allowDelete": false
+    }
+  },
+  "security": {
+    "send": {
+      "allow": [
+        "boss@example.com",
+        { "domain": "example.com" },
+        { "regex": "^noreply@[a-z0-9-]+\\.example\\.com$" }
+      ],
+      "deny": ["blocked@example.com", { "domain": "evil.example" }],
+      "recipientLists": {
+        "team": ["alice@example.com", "bob@example.com"]
+      },
+      "maxRecipients": 20,
+      "maxSubjectLength": 200,
+      "maxBodyLength": 100000,
+      "maxAttachments": 10,
+      "maxAttachmentBytes": 10485760,
+      "applyToDrafts": true
+    }
+  },
+  "audit": {
+    "stderr": true
+  }
+}
