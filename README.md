@@ -6,7 +6,7 @@ Ein **stdio-MCP-Server** für beliebige IMAP-/SMTP-Postfächer. Er bietet MCP-To
 
 **Sicherheitsmodell: Deny-by-default beim Senden.** Ohne explizite Allowlist wird nichts versendet. Deny-Regeln gewinnen immer. Secrets stehen niemals in der Konfigurationsdatei und niemals im Repository, sondern nur als Umgebungsvariablen aus einem Secret-Store.
 
-Veröffentlichung und Betrieb: siehe [`PUBLISHING.md`](PUBLISHING.md) für den Owner. Diese Anleitung beschreibt die **Nutzung** des Pakets; ein Publish wird hier nicht ausgeführt.
+Das Paket ist veröffentlicht als `@all-the.rest/email-mcp@0.1.0` und wird über `npx -y @all-the.rest/email-mcp` installiert. Diese Anleitung beschreibt die **Nutzung** des Pakets; ein Publish wird hier nicht ausgeführt.
 
 ## Installation
 
@@ -24,6 +24,14 @@ EMAIL_MCP_CONFIG=/pfad/zu/config.json npx -y @all-the.rest/email-mcp
 
 Der Server kommuniziert ausschließlich über **stdin/stdout** (MCP stdio). Alle Logs und Audit-Zeilen gehen nach **stderr** und stören damit das Protokoll nicht.
 
+## Schnellstart
+
+1. Kopiere [`config.example.json`](config.example.json) nach `~/.config/email-mcp/config.json` und passe Hosts, Ports, Benutzernamen, Ordner sowie die Empfänger-Allowlist an.
+2. Setze die Secrets als Umgebungsvariablen – z. B. `WORK_IMAP_PASSWORD` und `WORK_SMTP_PASSWORD` – über deinen Secret-Store. **Nie** direkt in die Config-Datei schreiben (siehe [Secret-Injektion](#secret-injektion-beispiele)).
+3. Konfiguriere deinen Client mit dem stdio-Befehl `npx -y @all-the.rest/email-mcp` (siehe [Client-Konfiguration](#client-konfiguration)).
+4. Teste im Client zuerst `list_accounts` und danach `list_mailboxes` mit `account: "work"`.
+5. Prüfe das erste Senden mit `send_message` und `dryRun: true`, bevor du wirklich sendest.
+
 ## Konfiguration
 
 Kopiere [`config.example.json`](config.example.json) und passe Hosts, Ports, Benutzernamen, Ordner und die Empfängerpolicy an. Standardpfad ist `~/.config/email-mcp/config.json`, überschreibbar mit `EMAIL_MCP_CONFIG`. Fehlt die Datei, bricht der Server mit einem klaren Pfad-Hinweis auf stderr ab.
@@ -33,7 +41,7 @@ Wichtige Punkte:
 - Jedes Konto hat einen eigenen Namen (`work`, `personal-oauth`, …) und eigene `imap`- und `smtp`-Zugangsdaten. Jedes Tool nimmt einen `account`-Parameter.
 - Die Authentifizierung unterstützt `password` (App-Passwort via `passwordEnv`) und `oauth2` (statisches `accessTokenEnv` oder Refresh über `refreshTokenEnv` + `tokenUrl`). `tokenUrl` muss `https://` verwenden.
 - Die Konfigurationsdatei enthält **ausschließlich Namen von Umgebungsvariablen**. Schreibt man z. B. `password` statt `passwordEnv` direkt einen Wert hinein, lehnt der Server das Laden ab.
-- Schlüssel die mit `_` beginnen (etwa `_comment`) werden ignoriert und können für Hinweise in der JSON-Datei genutzt werden.
+- Schlüssel, die mit `_` beginnen (etwa `_comment`), werden ignoriert und können für Hinweise in der JSON-Datei genutzt werden.
 - `security` ist optional – fehlt es oder ist `allow` leer, darf **nichts** gesendet werden.
 - `EMAIL_MCP_DEBUG=1` aktiviert zusätzliche Startmeldungen auf stderr; `EMAIL_MCP_AUDIT_LOG=false` deaktiviert die Audit-Ausgabe auf stderr (Default: an). Werte wie `true`, `1`, `yes`, `on` bzw. `false`, `0`, `no`, `off` sind erlaubt.
 
@@ -66,6 +74,29 @@ export WORK_SMTP_PASSWORD="$(op read 'op://Private/Work Mail/smtp-password')"
 
 Die Datei `.env*` ist in `.gitignore` ausgeschlossen. Gib Secrets niemals in Tool-Argumenten, Issues oder Logs weiter – der Server redaktiert konfigurierte Secret-Werte in Fehlermeldungen.
 
+## Konfigurationsreferenz
+
+Die wichtigsten Felder im Überblick; vollständige Beispiele stehen in [`config.example.json`](config.example.json).
+
+| Feld | Bedeutung |
+| --- | --- |
+| `accounts.<name>.imap.host` / `.smtp.host` | Hostname des IMAP- bzw. SMTP-Servers |
+| `accounts.<name>.imap.port` / `.smtp.port` | Port (z. B. 993 / 465 oder 587) |
+| `accounts.<name>.imap.secure` / `.smtp.secure` | TLS aktiv (`true`) oder nicht |
+| `accounts.<name>.imap.auth.method` / `.smtp.auth.method` | `password` oder `oauth2` |
+| `accounts.<name>.imap.auth.user` / `.smtp.auth.user` | Anmeldename / Adresse für IMAP und SMTP |
+| `accounts.<name>.*.auth.passwordEnv` | Name der ENV-Variable mit dem Passwort (App-Passwort) |
+| `accounts.<name>.*.auth.accessTokenEnv` | Name der ENV-Variable mit einem statischen OAuth2-Token |
+| `accounts.<name>.*.auth.refreshTokenEnv` | Name der ENV-Variable mit dem Refresh-Token (mit `tokenUrl`, `clientId`, `clientSecretEnv`, `scope`) |
+| `accounts.<name>.draftsFolder` / `.sentFolder` | Ordnernamen für Entwürfe und Gesendetes |
+| `accounts.<name>.allowDelete` | `delete_message` nur mit `true` (zusätzlich `UIDPLUS` nötig) |
+| `security.send.allow` / `.deny` | Erlaubte bzw. gesperrte Empfänger; `deny` gewinnt, ohne `allow` wird nichts gesendet |
+| `security.send.recipientLists` | Benannte Empfängergruppen: in `to`/`cc`/`bcc` als `@name` verwenden; die aufgelösten Adressen werden dann gegen Allow/Deny geprüft |
+| `security.send.applyToDrafts` | Empfängerpolicy auch auf `create_draft` anwenden (Default: `true`) |
+| `EMAIL_MCP_CONFIG` | Pfad zur Config-Datei (Default: `~/.config/email-mcp/config.json`) |
+| `EMAIL_MCP_DEBUG` | `1` aktiviert zusätzliche Startmeldungen auf stderr |
+| `EMAIL_MCP_AUDIT_LOG` | Audit-Ausgabe auf stderr abschalten mit `false` (Default: an) |
+
 ## Client-Konfiguration
 
 Alle Clients starten denselben stdio-Befehl: `npx -y @all-the.rest/email-mcp`. Die Secret-Werte werden über `env` injiziert, nicht in der Config-Datei gespeichert.
@@ -92,7 +123,7 @@ In `claude_desktop_config.json`:
 
 ### VS Code
 
-In `.vscode/mcp.json` (Secrets über `inputs` vom Typ `promptString` mit `password: true`, thereby nicht im Klartext in der Datei):
+In `.vscode/mcp.json` (Secrets über `inputs` vom Typ `promptString` mit `password: true`, damit nicht im Klartext in der Datei):
 
 ```json
 {
@@ -216,6 +247,16 @@ npx @modelcontextprotocol/inspector --cli npx @all-the.rest/email-mcp --method t
 
 Alle Tools außer `list_accounts` benötigen `account`. Fehler werden als MCP-Ergebnis mit `isError: true` und sanitisierter Nachricht zurückgegeben (keine Stacks, keine Secret-Werte).
 
+## Beispiel-Prompts für den Client
+
+- „Liste meine konfigurierten Konten auf.“
+- „Zeige mir die Ordner des Kontos `work`.“
+- „Suche nach ungelesenen Nachrichten in `work`.“
+- „Erstelle einen Entwurf an alice@example.com mit dem Betreff ‚Rückfragen‘.“
+- „Prüfe das Senden dieser Nachricht mit `dryRun: true`.“
+
+Der Assistent darf `send_message` **ohne** `dryRun` erst nach deiner ausdrücklichen Freigabe aufrufen. Ohne Allowlist wird ohnehin nichts gesendet.
+
 ## Sicherheitsmodell
 
 - **Deny-by-default:** Ohne `security.send.allow` wird nichts gesendet; `deny` gewinnt immer gegenüber `allow`.
@@ -233,4 +274,15 @@ Alle Tools außer `list_accounts` benötigen `account`. Fehler werden als MCP-Er
 - Anhänge werden beim Senden aus Base64 im Speicher dekodiert; es gibt keine Stream-Grenze jenseits der konfigurierten `maxAttachmentBytes`.
 - `UIDPLUS` muss vom Server explizit gemeldet werden; auf IMAP4rev2-Servern, die es nur implizit unterstützen, wird `delete_message` aus Sicherheitsgründen verweigert.
 - `read_message` gibt keine Attachment-Inhalte zurück, nur Metadaten.
-Getrennt vom Paket: Die Veröffentlichung bei npm und die optionale Registrierung im MCP Registry sind in [`PUBLISHING.md`](PUBLISHING.md) beschrieben und werden **nicht** durch diese Installation ausgeführt.
+
+## Troubleshooting
+
+| Symptom | Ursache | Lösung |
+| --- | --- | --- |
+| `Config file not found` | Die Datei fehlt am Standardpfad oder `EMAIL_MCP_CONFIG` zeigt auf einen falschen Pfad. | `config.example.json` nach `~/.config/email-mcp/config.json` kopieren oder `EMAIL_MCP_CONFIG` auf die vorhandene Datei setzen; der genaue Pfad steht in der stderr-Meldung. |
+| `Missing environment variable` | Eine in der Config referenzierte Variable (z. B. `WORK_IMAP_PASSWORD`) ist im Client-Prozess nicht gesetzt. | Variable im `env`-Block des Clients bzw. im Secret-Store setzen und die Schreibweise des Namens prüfen. |
+| `Send denied by recipient policy` | Der Empfänger steht nicht in `security.send.allow` oder trifft eine `deny`-Regel. | Adresse oder Domain zur Allowlist hinzufügen, `deny`-Regeln prüfen und mit `dryRun: true` testen. |
+| Keine Tools im Client sichtbar | Der Client startet den Server nicht oder die stdio-Verbindung ist fehlerhaft. | Im Client den Serverstatus prüfen (OpenCode: `/mcps`), `npx -y @all-the.rest/email-mcp` manuell starten und stderr lesen; `EMAIL_MCP_DEBUG=1` liefert mehr Meldungen. |
+| `Deleting messages requires UIDPLUS` | Der IMAP-Server meldet die Fähigkeit `UIDPLUS` nicht, obwohl `allowDelete: true` gesetzt ist. | Löschen bleibt auch mit `allowDelete: true` verweigert, bis der Server `UIDPLUS` meldet; ein einfaches EXPUNGE würde fremde `\Deleted`-Nachrichten entfernen. |
+
+Getrennt vom Paket: Die Veröffentlichung bei npm und die optionale Registrierung im MCP Registry laufen außerhalb dieser Anleitung; Status und Details stehen im GitHub-Repo: <https://github.com/all-the-rest/email-mcp>.
