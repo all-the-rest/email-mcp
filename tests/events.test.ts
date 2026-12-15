@@ -15,7 +15,7 @@ import {
 } from '../src/events';
 import type { WatchedMessageMeta } from '../src/mail';
 import { ModernProtocolTransport } from '../src/modern-protocol';
-import { createServer, type ServerMailService } from '../src/server';
+import { createServer, SERVER_NAME, SERVER_VERSION, type ServerMailService } from '../src/server';
 
 type JsonRpc = Record<string, unknown>;
 
@@ -296,7 +296,7 @@ describe('modern protocol negotiation (raw JSON-RPC, SDK 2.4 client shapes)', ()
     expect((capabilities.extensions as JsonRpc)['io.modelcontextprotocol/events']).toEqual({});
     expect(capabilities.tools).toEqual({ listChanged: false });
     const meta = result._meta as JsonRpc;
-    expect(meta['io.modelcontextprotocol/serverInfo']).toEqual({ name: 'email-mcp', version: '0.1.0' });
+    expect(meta['io.modelcontextprotocol/serverInfo']).toEqual({ name: SERVER_NAME, version: SERVER_VERSION });
   });
 
   it('modern tools/list, tools/call and ping carry resultType (and cache hints on tools/list)', async () => {
@@ -425,7 +425,7 @@ describe('legacy compatibility', () => {
     const client = new Client({ name: 'legacy-sdk-client', version: '1.0.0' });
     try {
       await client.connect(clientTransport);
-      expect(client.getServerVersion()).toMatchObject({ name: 'email-mcp', version: '0.1.0' });
+      expect(client.getServerVersion()).toMatchObject({ name: SERVER_NAME, version: SERVER_VERSION });
       const capabilities = client.getServerCapabilities() as unknown as JsonRpc;
       expect(capabilities).not.toHaveProperty('extensions');
       const { tools } = await client.listTools();
