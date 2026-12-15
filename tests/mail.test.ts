@@ -1,4 +1,6 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { getEventListeners } from 'node:events';
+import { createServer as createTcpServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -8,10 +10,14 @@ import {
   IMAP_SOCKET_TIMEOUT_MS,
   MailboxNotFoundError,
   MailService,
+  WATCHER_SOCKET_TIMEOUT_MS,
+  WATCH_IDLE_RESET_MS,
   WATCH_SPAN,
+  hasIdleCapability,
   isMailboxNotFound,
   type ImapClient,
   type Mailer,
+  type MailServiceOptions,
 } from '../src/mail';
 import type { MessageInput } from '../src/security';
 
@@ -42,6 +48,9 @@ function makeConfig(overrides: {
   allow?: Config['security']['send']['allow'];
   applyToDrafts?: boolean;
   allowDelete?: boolean;
+  imapHost?: string;
+  imapPort?: number;
+  imapSecure?: boolean;
 } = {}): Config {
   const directory = mkdtempSync(join(tmpdir(), 'email-mcp-mail-'));
   directories.push(directory);
@@ -52,9 +61,9 @@ function makeConfig(overrides: {
       accounts: {
         work: {
           imap: {
-            host: 'imap.example.com',
-            port: 993,
-            secure: true,
+            host: overrides.imapHost ?? 'imap.example.com',
+            port: overrides.imapPort ?? 993,
+            secure: overrides.imapSecure ?? true,
             auth: { method: 'password', user: 'identity@example.com', passwordEnv: 'WORK_IMAP_PASSWORD' },
           },
           smtp: {
@@ -132,6 +141,131 @@ function makeService(config: Config) {
 }
 
 const message: MessageInput = { to: ['allowed@example.com'], subject: 'Hello', text: 'Body\nline' };
+
+const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function waitForCondition(predicate: () => boolean, label: string, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+    await delay(2);
+  }
+}
+
+interface IdleDeferred {
+  resolve: (value?: boolean | undefined) => void;
+  reject: (error: unknown) => void;
+  settled: boolean;
+}
+
+/** Controllable watcher-side ImapFlow fake: event listeners, deferred idle(), capability map, close/logout tracking. */
+function makeWatchImap() {
+  const listeners = new Map<string, Array<(...args: Array<unknown>) => void>>();
+  const idleDeferreds: IdleDeferred[] = [];
+  const settlePendingIdle = (value?: boolean | undefined): void => {
+    for (const deferred of idleDeferreds) {
+      if (!deferred.settled) {
+        deferred.settled = true;
+        deferred.resolve(value);
+      }
+    }
+  };
+  const fake = {
+    connect: vi.fn().mockResolvedValue(undefined),
+    logout: vi.fn(async () => {
+      settlePendingIdle(undefined);
+    }),
+    close: vi.fn(() => {
+      settlePendingIdle(undefined);
+    }),
+    idle: vi.fn(() => {
+      let resolveDeferred: (value?: boolean | undefined) => void = () => undefined;
+      let rejectDeferred: (error: unknown) => void = () => undefined;
+      const promise = new Promise<boolean | undefined>((resolve, reject) => {
+        resolveDeferred = resolve;
+        rejectDeferred = reject;
+      });
+      idleDeferreds.push({
+        settled: false,
+        resolve: (value) => {
+          resolveDeferred(value);
+        },
+        reject: (error) => {
+          rejectDeferred(error);
+        },
+      });
+      return promise;
+    }),
+    mailboxOpen: vi.fn().mockResolvedValue({ path: 'INBOX', exists: 0 }),
+    on: vi.fn((event: string, callback: (...args: Array<unknown>) => void) => {
+      const registered = listeners.get(event) ?? [];
+      registered.push(callback);
+      listeners.set(event, registered);
+      return fake;
+    }),
+    emit(event: string, ...args: Array<unknown>): void {
+      for (const callback of [...(listeners.get(event) ?? [])]) callback(...args);
+    },
+    capabilities: new Map<string, boolean | number>([
+      ['UIDPLUS', true],
+      ['IDLE', true],
+    ]),
+    enabled: new Set<string>(),
+    getMailboxLock: vi.fn().mockResolvedValue({ path: 'INBOX', release: vi.fn() }),
+    status: vi.fn().mockResolvedValue({ path: 'INBOX', messages: 0, uidNext: 1, uidValidity: 12345n }),
+    idleDeferreds,
+    resolveIdle(index: number, value?: boolean | undefined): void {
+      const deferred = idleDeferreds[index];
+      if (deferred && !deferred.settled) {
+        deferred.settled = true;
+        deferred.resolve(value);
+      }
+    },
+    rejectIdle(index: number, error: unknown): void {
+      const deferred = idleDeferreds[index];
+      if (deferred && !deferred.settled) {
+        deferred.settled = true;
+        deferred.reject(error);
+      }
+    },
+  };
+  return fake;
+}
+
+type WatchFake = ReturnType<typeof makeWatchImap>;
+
+function makeWatchService(
+  options: {
+    watchBackoffBaseMs?: number;
+    watchBackoffMaxMs?: number;
+    watchIdleResetMs?: number;
+    customizeClient?: (client: WatchFake, index: number) => void;
+  } = {},
+) {
+  const clients: WatchFake[] = [];
+  const imapFactory = vi.fn((...args: Parameters<NonNullable<MailServiceOptions['imapFactory']>>) => {
+    const client = makeWatchImap();
+    options.customizeClient?.(client, clients.length);
+    clients.push(client);
+    void args;
+    return client as unknown as ImapClient;
+  });
+  const service = new MailService({
+    config: makeConfig(),
+    env: {
+      WORK_IMAP_PASSWORD: 'imap-secret-value-that-must-never-appear',
+      WORK_SMTP_PASSWORD: 'smtp-secret-value-that-must-never-appear',
+    },
+    imapFactory: imapFactory as unknown as NonNullable<MailServiceOptions['imapFactory']>,
+    smtpFactory: vi.fn(() => makeMailer() as unknown as Mailer),
+    auditLog: (line) => auditLines.push(line),
+    watchBackoffBaseMs: options.watchBackoffBaseMs ?? 5,
+    watchBackoffMaxMs: options.watchBackoffMaxMs ?? 50,
+    watchIdleResetMs: options.watchIdleResetMs ?? WATCH_IDLE_RESET_MS,
+    watchRandom: () => 0,
+  });
+  return { service, clients, imapFactory };
+}
 
 afterEach(() => {
   while (directories.length > 0) {
@@ -484,6 +618,345 @@ describe('MailService.watchSnapshot / listMailSince', () => {
   });
 });
 
+describe('hasIdleCapability (imapflow dist semantics)', () => {
+  // Matrix derived from the installed imapflow 2.12.2 dist (tools.js):
+  // hasCapability(conn, 'IDLE') = capabilities.has('IDLE'), else IDLE is in
+  // IMAP4REV2_FOLDED_CAPABILITIES so the result is isRev2Active(conn) =
+  // enabled.has('IMAP4REV2') || (capabilities.has('IMAP4rev2') &&
+  // !capabilities.has('IMAP4rev1')). Capability tokens reach the map
+  // uppercased by the dist parser, with rev tokens stored as
+  // 'IMAP4rev1'/'IMAP4rev2'.
+  const caps = (...names: string[]) => new Map(names.map((name) => [name, true] as const));
+  const enabledSet = (...names: string[]) => new Set(names);
+
+  it('plain IDLE token', () => {
+    expect(hasIdleCapability({ capabilities: caps('IDLE'), enabled: enabledSet() })).toBe(true);
+  });
+
+  it('no IDLE and no rev2 activity', () => {
+    expect(hasIdleCapability({ capabilities: caps('UIDPLUS'), enabled: enabledSet() })).toBe(false);
+    expect(hasIdleCapability({ capabilities: caps(), enabled: enabledSet() })).toBe(false);
+  });
+
+  it('enabled IMAP4REV2 folds IDLE in (no IDLE token needed)', () => {
+    expect(hasIdleCapability({ capabilities: caps('UIDPLUS'), enabled: enabledSet('IMAP4REV2') })).toBe(true);
+    // Enabled rev2 wins even when rev1 is also advertised.
+    expect(hasIdleCapability({ capabilities: caps('IMAP4rev2', 'IMAP4rev1'), enabled: enabledSet('IMAP4REV2') })).toBe(true);
+  });
+
+  it('rev2-only server (IMAP4rev2 without IMAP4rev1) folds IDLE in', () => {
+    expect(hasIdleCapability({ capabilities: caps('IMAP4rev2'), enabled: enabledSet() })).toBe(true);
+  });
+
+  it('IMAP4rev2 advertised alongside IMAP4rev1 is not rev2-active without ENABLE or a plain IDLE token', () => {
+    expect(hasIdleCapability({ capabilities: caps('IMAP4rev2', 'IMAP4rev1'), enabled: enabledSet() })).toBe(false);
+    expect(hasIdleCapability({ capabilities: caps('IMAP4rev1'), enabled: enabledSet() })).toBe(false);
+    // ...but the plain token still qualifies that same session.
+    expect(hasIdleCapability({ capabilities: caps('IDLE', 'IMAP4rev2', 'IMAP4rev1'), enabled: enabledSet() })).toBe(true);
+  });
+
+  it('tokens are exact (the dist parser uppercases them before storage)', () => {
+    expect(hasIdleCapability({ capabilities: caps('idle'), enabled: enabledSet() })).toBe(false);
+  });
+
+  it('missing collections never throw and report no IDLE', () => {
+    expect(hasIdleCapability({})).toBe(false);
+    expect(hasIdleCapability({ capabilities: undefined, enabled: undefined })).toBe(false);
+    expect(hasIdleCapability({ capabilities: caps('IDLE') })).toBe(true);
+  });
+
+  it('the default backoff-reset threshold is 30s', () => {
+    expect(WATCH_IDLE_RESET_MS).toBe(30_000);
+  });
+});
+
+describe('MailService.watchMailbox (IDLE watcher)', () => {
+  it('wakes on the exists event via a dedicated read-only client', async () => {
+    const { service, clients } = makeWatchService();
+    const onWake = vi.fn();
+    const unsubscribe = service.watchMailbox('work', 'INBOX', onWake);
+    await waitForCondition(() => clients[0]?.idleDeferreds.length === 1, 'watcher idle started');
+    expect(clients).toHaveLength(1);
+    expect(clients[0]?.connect).toHaveBeenCalledTimes(1);
+    expect(clients[0]?.mailboxOpen).toHaveBeenCalledWith('INBOX', { readOnly: true });
+    clients[0]?.emit('exists', { path: 'INBOX', count: 2, prevCount: 1 });
+    expect(onWake).toHaveBeenCalledTimes(1);
+    unsubscribe();
+    await waitForCondition(() => (clients[0]?.close.mock.calls.length ?? 0) === 1, 'watcher closed on unsubscribe');
+    expect(clients[0]?.logout).toHaveBeenCalledTimes(1);
+  });
+
+  it('wakes when idle() settles and re-idles after the rapid-return backoff', async () => {
+    const { service, clients } = makeWatchService();
+    const onWake = vi.fn();
+    const unsubscribe = service.watchMailbox('work', 'INBOX', onWake);
+    await waitForCondition(() => clients[0]?.idleDeferreds.length === 1, 'first idle started');
+    clients[0]?.resolveIdle(0, undefined);
+    await waitForCondition(() => onWake.mock.calls.length === 1, 'wake on idle settle');
+    await waitForCondition(() => (clients[0]?.idleDeferreds.length ?? 0) >= 2, 'second idle started');
+    expect(onWake).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
+
+  it('shares one dedicated client per (account, mailbox) and closes it at the last unsubscribe', async () => {
+    const { service, clients, imapFactory } = makeWatchService();
+    const first = vi.fn();
+    const second = vi.fn();
+    const unsubscribeFirst = service.watchMailbox('work', 'INBOX', first);
+    const unsubscribeSecond = service.watchMailbox('work', 'INBOX', second);
+    await waitForCondition(() => clients[0]?.idleDeferreds.length === 1, 'shared watcher idle started');
+    expect(clients).toHaveLength(1);
+    expect(imapFactory).toHaveBeenCalledTimes(1);
+    expect(imapFactory.mock.calls[0]?.[3]).toEqual({
+      disableAutoIdle: true,
+      socketTimeout: WATCHER_SOCKET_TIMEOUT_MS,
+    });
+    clients[0]?.emit('exists', { path: 'INBOX', count: 3, prevCount: 2 });
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledTimes(1);
+
+    unsubscribeFirst();
+    clients[0]?.emit('exists', { path: 'INBOX', count: 4, prevCount: 3 });
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledTimes(2);
+    expect(clients[0]?.close).not.toHaveBeenCalled();
+
+    unsubscribeSecond();
+    unsubscribeSecond(); // idempotent
+    await waitForCondition(() => (clients[0]?.close.mock.calls.length ?? 0) === 1, 'shared watcher closed');
+    expect(clients[0]?.logout).toHaveBeenCalledTimes(1);
+    expect(clients).toHaveLength(1);
+  });
+
+  it('missing IDLE capability stops quietly: no throw, no idle loop, polling path unaffected', async () => {
+    const { service, clients } = makeWatchService({
+      customizeClient: (client) => {
+        client.capabilities = new Map<string, boolean | number>([['UIDPLUS', true]]);
+      },
+    });
+    const onWake = vi.fn();
+    let unsubscribe: (() => void) | undefined;
+    expect(() => {
+      unsubscribe = service.watchMailbox('work', 'INBOX', onWake);
+    }).not.toThrow();
+    await waitForCondition(() => (clients[0]?.close.mock.calls.length ?? 0) === 1, 'capability-missing watcher closed');
+    expect(clients[0]?.mailboxOpen).not.toHaveBeenCalled();
+    expect(clients[0]?.idle).not.toHaveBeenCalled();
+    clients[0]?.emit('exists', { path: 'INBOX', count: 9, prevCount: 8 });
+    expect(onWake).not.toHaveBeenCalled();
+    // Polling path (shared connection) is unaffected by the dead watcher.
+    await expect(service.watchSnapshot('work', 'INBOX')).resolves.toEqual({ uidValidity: 12345, uidNext: 1 });
+    await delay(30);
+    // The watcher itself made exactly one attempt and did not retry-loop.
+    expect(clients[0]?.connect).toHaveBeenCalledTimes(1);
+    expect(onWake).not.toHaveBeenCalled();
+    unsubscribe?.();
+    expect(clients[0]?.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('mailbox-not-found on open stops the watcher quietly without retries', async () => {
+    const { service, clients } = makeWatchService({
+      customizeClient: (client) => {
+        client.mailboxOpen.mockRejectedValue(Object.assign(new Error('no such mailbox'), { code: 'NotFound' }));
+      },
+    });
+    const onWake = vi.fn();
+    expect(() => service.watchMailbox('work', 'Missing', onWake)).not.toThrow();
+    await waitForCondition(() => (clients[0]?.close.mock.calls.length ?? 0) === 1, 'missing-mailbox watcher closed');
+    await delay(30);
+    expect(clients).toHaveLength(1);
+    expect(onWake).not.toHaveBeenCalled();
+  });
+
+  it('connect failure reconnects with a new client after backoff while subscribed', async () => {
+    const { service, clients } = makeWatchService({
+      customizeClient: (client, index) => {
+        if (index === 0) client.connect.mockRejectedValue(new Error('connection refused'));
+      },
+    });
+    const onWake = vi.fn();
+    const unsubscribe = service.watchMailbox('work', 'INBOX', onWake);
+    await waitForCondition(() => (clients[1]?.idleDeferreds.length ?? 0) === 1, 'reconnected watcher idle');
+    expect(clients).toHaveLength(2);
+    expect(clients[0]?.close).toHaveBeenCalledTimes(1);
+    clients[1]?.emit('exists', { path: 'INBOX', count: 1, prevCount: 0 });
+    expect(onWake).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
+
+  it('idle() rejection closes the client and reconnects a new one', async () => {
+    const { service, clients } = makeWatchService();
+    const onWake = vi.fn();
+    const unsubscribe = service.watchMailbox('work', 'INBOX', onWake);
+    await waitForCondition(() => clients[0]?.idleDeferreds.length === 1, 'first idle started');
+    clients[0]?.rejectIdle(0, new Error('socket dropped'));
+    await waitForCondition(() => (clients[1]?.idleDeferreds.length ?? 0) === 1, 'reconnected idle after rejection');
+    expect(clients).toHaveLength(2);
+    expect(clients[0]?.close).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
+
+  it('idle() returning false is treated as a failure and reconnects', async () => {
+    const { service, clients } = makeWatchService();
+    const onWake = vi.fn();
+    const unsubscribe = service.watchMailbox('work', 'INBOX', onWake);
+    await waitForCondition(() => clients[0]?.idleDeferreds.length === 1, 'first idle started');
+    clients[0]?.resolveIdle(0, false);
+    await waitForCondition(() => (clients[1]?.idleDeferreds.length ?? 0) === 1, 'reconnected idle after false');
+    expect(clients).toHaveLength(2);
+    unsubscribe();
+  });
+
+  it('an error event wakes once and reconnects on the following idle settle', async () => {
+    const { service, clients } = makeWatchService();
+    const onWake = vi.fn();
+    const unsubscribe = service.watchMailbox('work', 'INBOX', onWake);
+    await waitForCondition(() => clients[0]?.idleDeferreds.length === 1, 'first idle started');
+    clients[0]?.emit('error', new Error('connection terminated'));
+    expect(onWake).toHaveBeenCalledTimes(1);
+    clients[0]?.resolveIdle(0, undefined);
+    await waitForCondition(() => (clients[1]?.idleDeferreds.length ?? 0) === 1, 'reconnected idle after error event');
+    expect(onWake).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
+
+  it('unsubscribe during reconnect backoff stops everything (no further clients)', async () => {
+    const { service, clients } = makeWatchService({
+      watchBackoffBaseMs: 80,
+      watchBackoffMaxMs: 80,
+      customizeClient: (client, index) => {
+        if (index === 0) client.connect.mockRejectedValue(new Error('connection refused'));
+      },
+    });
+    const onWake = vi.fn();
+    const unsubscribe = service.watchMailbox('work', 'INBOX', onWake);
+    await waitForCondition(() => (clients[0]?.connect.mock.calls.length ?? 0) === 1, 'first connect attempted');
+    await waitForCondition(() => (clients[0]?.close.mock.calls.length ?? 0) === 1, 'failed client closed before backoff');
+    unsubscribe();
+    await delay(200);
+    expect(clients).toHaveLength(1);
+    expect(onWake).not.toHaveBeenCalled();
+  });
+
+  it('rapid idle() returns are backed off, not hot-looped', async () => {
+    const { service, clients } = makeWatchService({
+      watchBackoffBaseMs: 5,
+      watchBackoffMaxMs: 20,
+      customizeClient: (client) => {
+        client.idle.mockResolvedValue(undefined);
+      },
+    });
+    const onWake = vi.fn();
+    const unsubscribe = service.watchMailbox('work', 'INBOX', onWake);
+    await delay(120);
+    const idleCalls = clients[0]?.idle.mock.calls.length ?? 0;
+    expect(idleCalls).toBeGreaterThanOrEqual(2);
+    expect(idleCalls).toBeLessThanOrEqual(25);
+    unsubscribe();
+  });
+
+  it('an idle() settle at/above the reset threshold skips the backoff sleep', async () => {
+    const { service, clients } = makeWatchService({
+      // A huge backoff must NOT be slept after a qualifying settle.
+      watchBackoffBaseMs: 5_000,
+      watchBackoffMaxMs: 5_000,
+      watchIdleResetMs: 10,
+      customizeClient: (client) => {
+        client.idle.mockImplementation(async () => {
+          await delay(25);
+        });
+      },
+    });
+    const onWake = vi.fn();
+    const unsubscribe = service.watchMailbox('work', 'INBOX', onWake);
+    // Second idle starts promptly (~25 ms settle), not after a 5 s backoff.
+    await waitForCondition(() => (clients[0]?.idle.mock.calls.length ?? 0) >= 2, 'second idle after long settle');
+    unsubscribe();
+  });
+
+  it('many rapid idle/backoff cycles retain no abort listeners; unsubscribe closes exactly once', async () => {
+    const { service, clients } = makeWatchService({
+      watchBackoffBaseMs: 5,
+      watchBackoffMaxMs: 20,
+      customizeClient: (client) => {
+        client.idle.mockResolvedValue(undefined);
+      },
+    });
+    const onWake = vi.fn();
+    const unsubscribe = service.watchMailbox('work', 'INBOX', onWake);
+    await waitForCondition(() => (clients[0]?.idle.mock.calls.length ?? 0) >= 20, 'many rapid idle cycles');
+    // Read the entry's signal through the private registry (test-only cast;
+    // no production surface exposes it): each idle race / backoff sleep
+    // registers exactly one abort listener and removes it on settle, so
+    // the count must stay <= 1 across cycles instead of growing per cycle.
+    const internal = service as unknown as { watchers: Map<string, { controller: AbortController }> };
+    const entry = [...internal.watchers.values()][0];
+    expect(entry).toBeTruthy();
+    const signal = entry?.controller.signal as AbortSignal;
+    for (let sample = 0; sample < 20; sample++) {
+      expect(getEventListeners(signal, 'abort').length).toBeLessThanOrEqual(1);
+      await delay(2);
+    }
+    unsubscribe();
+    unsubscribe(); // idempotent
+    await waitForCondition(() => (clients[0]?.close.mock.calls.length ?? 0) === 1, 'watcher closed on unsubscribe');
+    await delay(60);
+    const idleCallsAtClose = clients[0]?.idle.mock.calls.length ?? 0;
+    const wakesAtClose = onWake.mock.calls.length;
+    await delay(60);
+    expect(clients[0]?.close).toHaveBeenCalledTimes(1);
+    expect(clients[0]?.logout).toHaveBeenCalledTimes(1);
+    expect(idleCallsAtClose).toBeGreaterThanOrEqual(20);
+    // No further cycles or wakes after unsubscribe, and no listener remains.
+    expect(clients[0]?.idle.mock.calls.length).toBe(idleCallsAtClose);
+    expect(onWake.mock.calls.length).toBe(wakesAtClose);
+    expect(getEventListeners(signal, 'abort')).toHaveLength(0);
+  });
+
+  it('MailService.close() closes watcher clients and stops reconnects', async () => {
+    const { service, clients } = makeWatchService();
+    const onWake = vi.fn();
+    service.watchMailbox('work', 'INBOX', onWake);
+    await waitForCondition(() => clients[0]?.idleDeferreds.length === 1, 'watcher idle started');
+    await service.close();
+    expect(clients[0]?.close).toHaveBeenCalledTimes(1);
+    expect(clients[0]?.logout).toHaveBeenCalledTimes(1);
+    await delay(30);
+    expect(clients).toHaveLength(1);
+    clients[0]?.emit('exists', { path: 'INBOX', count: 5, prevCount: 4 });
+    expect(onWake).not.toHaveBeenCalled();
+  });
+
+  it('unknown account and invalid mailbox never throw and create no client', () => {
+    const { service, clients } = makeWatchService();
+    const onWake = vi.fn();
+    expect(() => service.watchMailbox('nope', 'INBOX', onWake)).not.toThrow();
+    expect(() => service.watchMailbox('work', '', onWake)).not.toThrow();
+    expect(clients).toHaveLength(0);
+    expect(onWake).not.toHaveBeenCalled();
+  });
+
+  it('the default factory builds the watcher client with disableAutoIdle and the large finite watcher socketTimeout', async () => {
+    imapCtor.options.length = 0;
+    const service = new MailService({
+      config: makeConfig(),
+      env: { WORK_IMAP_PASSWORD: 'imap-secret-value-that-must-never-appear' },
+    });
+    const unsubscribe = service.watchMailbox('work', 'INBOX', () => undefined);
+    await waitForCondition(() => imapCtor.options.length === 1, 'watcher client constructed');
+    expect(imapCtor.options[0]?.disableAutoIdle).toBe(true);
+    // Watcher clients request WATCHER_SOCKET_TIMEOUT_MS (24 h) through the
+    // constructor — never 0, which the dist normalizes to its 300 s default,
+    // and never a post-construction property assignment, which would also
+    // zero the IDLE continuation timer. The shared cached client keeps
+    // IMAP_SOCKET_TIMEOUT_MS (asserted in the socketTimeout test above,
+    // unchanged).
+    expect(WATCHER_SOCKET_TIMEOUT_MS).toBe(86_400_000);
+    expect(imapCtor.options[0]?.socketTimeout).toBe(WATCHER_SOCKET_TIMEOUT_MS);
+    unsubscribe();
+  });
+});
+
 describe('MailService.deleteMessage', () => {
   it('refuses deletion by default and allows it only when explicitly enabled', async () => {
     const disabled = makeService(makeConfig());
@@ -502,4 +975,208 @@ describe('MailService.deleteMessage', () => {
     expect(enabled.imap.getMailboxLock).not.toHaveBeenCalled();
     expect(enabled.imap.messageDelete).not.toHaveBeenCalled();
   });
+});
+
+describe('MailService watcher against the real imapflow dist (localhost fake IMAP server)', () => {
+  it('survives a delayed IDLE continuation, wakes on EXISTS without reconnecting, and closes cleanly', async () => {
+    // This file mocks 'imapflow' for the other tests (constructor-arg capture
+    // only — mock tests cannot see dist timer behaviour). Load a fresh
+    // src/mail against the REAL dist so the default factory (buildImapClient,
+    // no imapFactory override) drives a real ImapFlow client over loopback.
+    // This describe is last in the file, so unmocking cannot disturb earlier
+    // mock-based tests.
+    vi.resetModules();
+    vi.doUnmock('imapflow');
+    const realMail = await import('../src/mail');
+
+    const CAPS = 'IMAP4rev1 IDLE ENABLE NAMESPACE UIDPLUS UNSELECT';
+    const state = {
+      connections: 0,
+      closedConnections: 0,
+      idleCount: 0,
+      doneCount: 0,
+      plusSent: false,
+      exists: 1,
+      idling: false,
+      idleTag: '',
+    };
+    const sockets = new Set<Socket>();
+    let currentSocket: Socket | null = null;
+    const writeLine = (socket: Socket, line: string): void => {
+      if (!socket.destroyed) socket.write(`${line}\r\n`);
+    };
+
+    const server = createTcpServer((socket) => {
+      state.connections += 1;
+      sockets.add(socket);
+      currentSocket = socket;
+      let buffer = '';
+      let plusTimer: ReturnType<typeof setTimeout> | null = null;
+      socket.write('* OK fake IMAP ready\r\n');
+      socket.on('data', (chunk: Buffer) => {
+        buffer += chunk.toString('utf8');
+        let idx = buffer.indexOf('\r\n');
+        while (idx >= 0) {
+          const line = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          idx = buffer.indexOf('\r\n');
+          if (!line) continue;
+          if (/^DONE$/i.test(line.trim())) {
+            state.doneCount += 1;
+            state.idling = false;
+            if (state.idleTag) writeLine(socket, `${state.idleTag} OK IDLE terminated`);
+            state.idleTag = '';
+            continue;
+          }
+          const parts = line.split(/\s+/);
+          const tag = parts[0] ?? '';
+          const cmd = (parts[1] ?? '').toUpperCase();
+          switch (cmd) {
+            case 'CAPABILITY':
+              writeLine(socket, `* CAPABILITY ${CAPS}`);
+              writeLine(socket, `${tag} OK CAPABILITY completed`);
+              break;
+            case 'LOGIN':
+              writeLine(socket, `${tag} OK [CAPABILITY ${CAPS}] logged in`);
+              break;
+            case 'NAMESPACE':
+              writeLine(socket, '* NAMESPACE (("" "/")) (NIL) (NIL)');
+              writeLine(socket, `${tag} OK NAMESPACE completed`);
+              break;
+            case 'ENABLE': {
+              const exts = parts.slice(2).join(' ');
+              if (exts) writeLine(socket, `* ENABLED ${exts}`);
+              writeLine(socket, `${tag} OK ENABLE completed`);
+              break;
+            }
+            case 'LIST':
+              writeLine(socket, '* LIST (\\HasNoChildren) "/" INBOX');
+              writeLine(socket, `${tag} OK LIST completed`);
+              break;
+            case 'LSUB':
+              writeLine(socket, '* LSUB (\\HasNoChildren) "/" INBOX');
+              writeLine(socket, `${tag} OK LSUB completed`);
+              break;
+            case 'EXAMINE':
+            case 'SELECT':
+              writeLine(socket, '* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)');
+              writeLine(
+                socket,
+                '* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft \\*)] flags permitted',
+              );
+              writeLine(socket, `* ${state.exists} EXISTS`);
+              writeLine(socket, '* 1 RECENT');
+              writeLine(socket, '* OK [UIDVALIDITY 4242] UIDs valid');
+              writeLine(socket, `* OK [UIDNEXT ${state.exists + 1}] predicted next UID`);
+              writeLine(socket, '* OK [UNSEEN 1] first unseen');
+              writeLine(socket, `${tag} OK ${cmd === 'EXAMINE' ? '[READ-ONLY]' : '[READ-WRITE]'} ${cmd} completed`);
+              break;
+            case 'STATUS':
+              writeLine(
+                socket,
+                `* STATUS INBOX (MESSAGES ${state.exists} UIDNEXT ${state.exists + 1} UIDVALIDITY 4242 UNSEEN 1)`,
+              );
+              writeLine(socket, `${tag} OK STATUS completed`);
+              break;
+            case 'IDLE':
+              state.idleCount += 1;
+              state.idleTag = tag;
+              state.idling = true;
+              state.plusSent = false;
+              // Deliberately delay the "+" continuation by ~80 ms: with the
+              // old property-zeroing bug the real dist arms its continuation
+              // timer with 0 and kills IDLE (ETIMEOUT/close) within a few ms,
+              // long before this fires.
+              plusTimer = setTimeout(() => {
+                if (state.idling && !socket.destroyed) {
+                  writeLine(socket, '+ idling');
+                  state.plusSent = true;
+                }
+              }, 80);
+              break;
+            case 'LOGOUT':
+              writeLine(socket, '* BYE fake logout');
+              writeLine(socket, `${tag} OK LOGOUT completed`);
+              setTimeout(() => socket.end(), 20);
+              break;
+            case 'NOOP':
+              writeLine(socket, `${tag} OK NOOP completed`);
+              break;
+            case 'CLOSE':
+            case 'UNSELECT':
+              writeLine(socket, `${tag} OK ${cmd} completed`);
+              break;
+            default:
+              writeLine(socket, `${tag} BAD unhandled command`);
+          }
+        }
+      });
+      socket.on('close', () => {
+        state.closedConnections += 1;
+        sockets.delete(socket);
+        if (plusTimer) clearTimeout(plusTimer);
+        if (currentSocket === socket) currentSocket = null;
+        state.idling = false;
+      });
+      socket.on('error', () => undefined);
+    });
+
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server.once('error', rejectListen);
+      server.listen(0, '127.0.0.1', () => resolveListen());
+    });
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('fake IMAP server has no TCP port');
+
+    const service = new realMail.MailService({
+      config: makeConfig({ imapHost: '127.0.0.1', imapPort: address.port, imapSecure: false }),
+      env: {
+        WORK_IMAP_PASSWORD: 'fake-real-imap-password',
+        WORK_SMTP_PASSWORD: 'fake-real-smtp-password',
+      },
+      auditLog: () => undefined,
+      // No imapFactory: the real default buildImapClient drives the watcher.
+      watchBackoffBaseMs: 50,
+      watchBackoffMaxMs: 50,
+    });
+    const onWake = vi.fn();
+    let unsubscribe: (() => void) | undefined;
+    try {
+      unsubscribe = service.watchMailbox('work', 'INBOX', onWake);
+      await waitForCondition(() => state.idleCount >= 1, 'real IDLE started', 4_000);
+      await waitForCondition(() => state.plusSent, 'delayed IDLE + continuation sent', 4_000);
+      await delay(30); // short settle for the client to process the "+"
+      expect(state.connections).toBe(1);
+      expect(state.closedConnections).toBe(0);
+      expect(onWake).not.toHaveBeenCalled();
+
+      if (!currentSocket) throw new Error('fake IMAP server lost the watcher socket');
+      state.exists = 2;
+      writeLine(currentSocket, '* 2 EXISTS');
+      await waitForCondition(() => onWake.mock.calls.length >= 1, 'wake from EXISTS during IDLE', 4_000);
+      await delay(50); // short settle: a spurious drop/reconnect would show here
+      expect(state.connections).toBe(1);
+      expect(state.idleCount).toBe(1);
+      expect(state.closedConnections).toBe(0);
+
+      unsubscribe();
+      unsubscribe = undefined;
+      await waitForCondition(() => state.closedConnections >= 1, 'server saw watcher connection close', 4_000);
+    } finally {
+      try {
+        unsubscribe?.();
+      } catch {
+        // Teardown must not mask the test outcome.
+      }
+      await Promise.race([
+        service.close().catch(() => undefined),
+        delay(1_500),
+      ]);
+      for (const socket of sockets) socket.destroy();
+      await Promise.race([
+        new Promise<void>((resolveClose) => server.close(() => resolveClose())),
+        delay(1_000),
+      ]);
+    }
+  }, 15_000);
 });

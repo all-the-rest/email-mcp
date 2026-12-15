@@ -22,8 +22,12 @@
  * and holds the mailbox lock for the whole bounded batch per poll
  * (status + one ranged envelope fetch over a bounded UID span, at most
  * MAX_WATCH_BATCH messages delivered), releasing it afterwards — not per
- * message. IDLE is not used, so
- * subscriptions never fight the shared connection's lock model.
+ * message. On top of that safety net, an optional IDLE watcher
+ * (EventMailSource.watchMailbox, one dedicated read-only connection per
+ * account+mailbox shared by all streams for that key) wakes streams
+ * immediately on new mail; polling still runs every pollIntervalMs
+ * unchanged when IDLE is healthy, and remains the only path when the
+ * source has no watcher or the server offers no IDLE.
  * Defaults: poll every 5 s, heartbeat grant 15 s (client suggestion
  * clamped to 1–60 s), IMAP error backoff doubling from the poll interval
  * up to 30 s (plus up to 50% jitter), at most MAX_EVENT_STREAMS concurrent
@@ -40,7 +44,10 @@ import {
   type WatchSnapshot as MailboxSnapshotShape,
   type WatchedMessageMeta,
 } from './mail.js';
+import { jitteredBackoff } from './backoff.js';
 import { combineSignals, sendNotification, SUBSCRIPTION_ID_META_KEY } from './modern-protocol.js';
+
+export { jitteredBackoff };
 
 export const EMAIL_RECEIVED_EVENT = 'email.received';
 
@@ -52,17 +59,23 @@ export const MAX_ERROR_BACKOFF_MS = 30_000;
 /** Hard cap on concurrent events/stream subscriptions per server process. */
 export const MAX_EVENT_STREAMS = 16;
 
-/** Error backoff plus up to 50% random jitter (base backoff itself stays capped by maxBackoffMs). */
-export function jitteredBackoff(backoffMs: number, random: () => number = Math.random): number {
-  const roll = Math.min(Math.max(random(), 0), 1);
-  return backoffMs + roll * backoffMs * 0.5;
-}
-
 export interface EventMailSource {
   accounts(): string[];
   watchSnapshot(account: string, mailbox: string): Promise<MailboxSnapshotShape>;
   listMailSince(account: string, mailbox: string, afterUid: number, limit?: number): Promise<MailSinceResult>;
   sanitize?(error: unknown): string;
+  /**
+   * Optional IDLE push: subscribe to "mailbox may have changed" wakes for
+   * (account, mailbox). Synchronous, returns an idempotent unsubscribe,
+   * and must never throw. Absent or failing = pure polling (unchanged
+   * behaviour). Wakes carry no content; they only prompt an immediate poll.
+   *
+   * A source may keep a terminal watcher entry (no IDLE capability /
+   * mailbox not found / missing client methods) until every reference to
+   * it drains; later joiners on that key then get no wakes (and no watcher
+   * restart) for as long as the entry lives — polling remains the fallback.
+   */
+  watchMailbox?(account: string, mailbox: string, onWake: () => void): () => void;
 }
 
 export interface EmailReceivedArgs {
@@ -331,6 +344,55 @@ export function registerEvents(server: McpServer, source: EventMailSource, optio
   const now = options.now ?? (() => Date.now());
   const openStreams = new Set<object>();
 
+  // Wake registry: one source.watchMailbox subscription per (account,
+  // mailbox) key, fanned out to every stream on that key. The first
+  // stream creates it, the last stream's release unsubscribes it.
+  const wakeRegistry = new Map<string, { listeners: Set<() => void>; unsubscribe: () => void }>();
+  const acquireMailboxWake = (account: string, mailbox: string, listener: () => void): (() => void) => {
+    if (typeof source.watchMailbox !== 'function') return () => undefined;
+    const key = JSON.stringify([account, mailbox]);
+    let entry = wakeRegistry.get(key);
+    if (!entry) {
+      const listeners = new Set<() => void>();
+      let unsubscribe: () => void;
+      try {
+        unsubscribe =
+          source.watchMailbox(account, mailbox, () => {
+            for (const wake of [...listeners]) {
+              try {
+                wake();
+              } catch {
+                // One stream's wake must not break the others.
+              }
+            }
+          }) ?? (() => undefined);
+      } catch {
+        // A failing watcher is pure polling, never an error to the stream.
+        return () => undefined;
+      }
+      entry = {
+        listeners,
+        unsubscribe: typeof unsubscribe === 'function' ? unsubscribe : () => undefined,
+      };
+      wakeRegistry.set(key, entry);
+    }
+    entry.listeners.add(listener);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      entry.listeners.delete(listener);
+      if (entry.listeners.size === 0) {
+        if (wakeRegistry.get(key) === entry) wakeRegistry.delete(key);
+        try {
+          entry.unsubscribe();
+        } catch {
+          // Unsubscribe must never break stream teardown.
+        }
+      }
+    };
+  };
+
   server.server.setRequestHandler(eventsListRequestSchema, async (request) => {
     const cursor = request.params?.cursor;
     if (cursor !== undefined && cursor !== null && typeof cursor !== 'string') {
@@ -379,6 +441,41 @@ export function registerEvents(server: McpServer, source: EventMailSource, optio
           resolve();
         };
         signal.addEventListener('abort', onAbort, { once: true });
+      });
+    };
+
+    // IDLE wake for this stream: `wakeDue` coalesces every wake that
+    // arrives while the stream is busy processing into exactly one
+    // immediate repoll (consumed at the top of the loop); a wake during
+    // sleep resolves the sleep at once. After a wake-triggered poll that
+    // found nothing new, wakeDue is already consumed and the next sleep
+    // is the normal interval — no sleep(0) spin.
+    let releaseWake: (() => void) | undefined;
+    let wakeDue = false;
+    let wakeResolve: (() => void) | null = null;
+    const onWake = (): void => {
+      wakeDue = true;
+      const resolveWake = wakeResolve;
+      if (resolveWake) {
+        wakeResolve = null;
+        resolveWake();
+      }
+    };
+    const sleepWithWake = async (ms: number): Promise<void> => {
+      if (ms <= 0 || signal.aborted || wakeDue) return;
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = (): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal.removeEventListener('abort', finish);
+          if (wakeResolve === finish) wakeResolve = null;
+          resolve();
+        };
+        const timer = setTimeout(finish, ms);
+        wakeResolve = finish;
+        signal.addEventListener('abort', finish, { once: true });
       });
     };
 
@@ -457,7 +554,15 @@ export function registerEvents(server: McpServer, source: EventMailSource, optio
 
       let nextPollAt = now();
       backoffMs = pollIntervalMs;
+      // Subscribe to IDLE wakes only once the start position is fixed:
+      // the first loop iteration polls immediately anyway, and a wake
+      // before this point would be a no-op. Released in `finally`.
+      releaseWake = acquireMailboxWake(args.account, args.mailbox, onWake);
       while (!signal.aborted) {
+        if (wakeDue) {
+          wakeDue = false;
+          nextPollAt = Math.min(nextPollAt, now());
+        }
         const current = now();
         if (current >= nextPollAt) {
           let result: MailSinceResult | undefined;
@@ -592,13 +697,18 @@ export function registerEvents(server: McpServer, source: EventMailSource, optio
         if (signal.aborted) break;
         const untilPoll = Math.max(0, nextPollAt - now());
         const untilHeartbeat = Math.max(0, lastNotifyAt + heartbeatGrant - now());
-        await sleep(Math.min(untilPoll, untilHeartbeat, pollIntervalMs));
+        await sleepWithWake(Math.min(untilPoll, untilHeartbeat, pollIntervalMs));
       }
       // Returning a result after a client cancel is suppressed by the SDK
       // (it checks the request signal); after a server-shutdown abort it
       // is sent as the StreamEventsResult final frame. Both are spec-ok.
       return { resultType: 'complete', _meta: { [SUBSCRIPTION_ID_META_KEY]: subscriptionId } } as never;
     } finally {
+      try {
+        releaseWake?.();
+      } catch {
+        // Release must never mask the stream's own outcome.
+      }
       openStreams.delete(streamToken);
     }
   });

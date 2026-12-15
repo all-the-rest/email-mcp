@@ -47,6 +47,19 @@ class FakeMail implements EventMailSource {
     this.messages.push(meta);
     this.uidNext = Math.max(this.uidNext, meta.uid + 1);
   }
+  private readonly watchers = new Set<() => void>();
+  watchMailbox(_account: string, _mailbox: string, onWake: () => void): () => void {
+    this.watchers.add(onWake);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.watchers.delete(onWake);
+    };
+  }
+  wake(): void {
+    for (const onWake of [...this.watchers]) onWake();
+  }
 }
 
 interface App {
@@ -68,6 +81,7 @@ type Act =
   | { op: 'reopen' }
   | { op: 'addMatching' }
   | { op: 'addNonMatching' }
+  | { op: 'wake' }
   | { op: 'cancel' };
 
 type Reply =
@@ -75,6 +89,7 @@ type Reply =
   | { op: 'delivered'; intended: 'addMatching' | 'addNonMatching'; uid: number; eventId: string; dataKeys: string[] }
   | { op: 'skipped'; uid: number; processedUid: number }
   | { op: 'cancelled' }
+  | { op: 'woke' }
   | { op: 'noop' };
 
 interface Snap { delivered: string[]; openStreams: number }
@@ -153,6 +168,9 @@ const appHost = host<App, Act, Reply, Snap>({
       const uid = ++app.nextUid;
       const from = a.op === 'addMatching' ? 'alice@example.com' : 'bob@example.com';
       app.fake.add({ uid, subject: `model ${uid}`, from: [from], date: '2026-02-19T15:30:00.000Z', flags: [], messageId: `<m${uid}@x>` });
+      // IDLE-style wake right after the arrival: delivery may now come
+      // from the wake-triggered poll instead of the timer poll.
+      app.fake.wake();
       const deadline = Date.now() + 3000;
       for (;;) {
         const ev = app.peer.find((m) => m.method === 'notifications/events/event' && paramsOf(m).eventId === eventIdForUid(uid));
@@ -168,6 +186,14 @@ const appHost = host<App, Act, Reply, Snap>({
         if (Date.now() > deadline) throw new Error(`timeout waiting delivery/skip of uid ${uid}`);
         await sleep(2);
       }
+    }
+    if (a.op === 'wake') {
+      if (app.streamIds.size === 0) return { op: 'noop' };
+      // Wake with no arrival: the woken poll must change nothing
+      // (no phantom/duplicate delivery — the check invariants cover it).
+      app.fake.wake();
+      await sleep(10);
+      return { op: 'woke' };
     }
     // cancel
     if (app.streamIds.size === 0) return { op: 'noop' };
@@ -209,6 +235,7 @@ export default test<Act, State, { app: typeof appHost }>({
     return [
       choice<Act>({ op: 'addMatching' }, 2),
       choice<Act>({ op: 'addNonMatching' }, 2),
+      choice<Act>({ op: 'wake' }),
       choice<Act>({ op: 'cancel' }),
     ];
   },
@@ -232,6 +259,7 @@ export default test<Act, State, { app: typeof appHost }>({
     } else if (r.op === 'cancelled') {
       w.state.open = false;
     }
+    // 'woke' / 'noop': no model state change by construction.
   },
   check(w) {
     const delivered = w.snapshots.app.delivered;

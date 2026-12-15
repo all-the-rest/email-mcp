@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { ImapFlow, type SearchObject } from 'imapflow';
 import { simpleParser } from 'mailparser';
 import nodemailer, { type Transporter } from 'nodemailer';
+import { jitteredBackoff } from './backoff.js';
 import type {
   AccountConfig,
   AuthConfig,
@@ -49,6 +50,11 @@ export type ImapClient = Pick<
   ImapFlow,
   | 'connect'
   | 'logout'
+  | 'close'
+  | 'idle'
+  | 'mailboxOpen'
+  | 'on'
+  | 'enabled'
   | 'list'
   | 'status'
   | 'getMailboxLock'
@@ -81,10 +87,29 @@ export interface ResolvedAuth {
 export interface MailServiceOptions {
   config: Config;
   env?: NodeJS.ProcessEnv;
-  imapFactory?: (account: string, config: AccountConfig, auth: ResolvedAuth) => ImapClient;
+  /**
+   * Builds one IMAP client. The optional fourth argument is set only for the
+   * dedicated IDLE watcher client (`disableAutoIdle: true,
+   * socketTimeout: WATCHER_SOCKET_TIMEOUT_MS` — see buildImapClient); the
+   * shared cached client never sets it.
+   */
+  imapFactory?: (
+    account: string,
+    config: AccountConfig,
+    auth: ResolvedAuth,
+    options?: { disableAutoIdle?: boolean; socketTimeout?: number },
+  ) => ImapClient;
   smtpFactory?: (account: string, config: AccountConfig, auth: ResolvedAuth) => Mailer;
   auditLog?: (line: string) => void;
   fetchImpl?: typeof fetch;
+  /** Internal/test seam: base delay (ms) for watcher reconnect/rapid-IDLE backoff (default 1000). */
+  watchBackoffBaseMs?: number;
+  /** Internal/test seam: cap (ms) for watcher reconnect/rapid-IDLE backoff (default 30000). */
+  watchBackoffMaxMs?: number;
+  /** Internal/test seam: an idle() session at least this long (ms) resets the watcher backoff; shorter settles sleep the current backoff (default 30000). */
+  watchIdleResetMs?: number;
+  /** Internal/test seam: jitter source in [0, 1] for watcher backoff (default Math.random). */
+  watchRandom?: () => number;
 }
 
 export interface SearchOptions {
@@ -296,30 +321,113 @@ function domainOf(address: string): string {
 }
 
 /**
- * Explicit IMAP socket inactivity timeout (5 minutes, the ImapFlow default,
- * pinned here so library default drift cannot silently change it).
+ * Explicit IMAP socket inactivity timeout for the *shared* cached client
+ * (5 minutes, the ImapFlow default, pinned here so library default drift
+ * cannot silently change it).
  * ImapFlow's socketTimeout arms `socket.setTimeout` (inactivity, not a
  * per-command budget): the timeout handler re-arms while a fetch response
  * is being processed, NOOP-probes when a lock/download is merely quiet,
  * and only errors when an in-flight command is truly stuck. A long
  * `read_message` download that keeps delivering (or draining) data is
  * therefore not truncated by this value.
+ *
+ * Dedicated IDLE watcher clients deliberately do not use this value: a
+ * legitimate long IDLE wait would hit the inactivity watchdog every 300 s
+ * and settle spuriously. They are built with the large finite
+ * WATCHER_SOCKET_TIMEOUT_MS instead (see below).
  */
 export const IMAP_SOCKET_TIMEOUT_MS = 5 * 60 * 1000;
 
-function buildImapClient(_account: string, config: AccountConfig, auth: ResolvedAuth): ImapClient {
+/**
+ * Socket inactivity timeout for dedicated IDLE watcher clients (24 h).
+ * ImapFlow's constructor accepts positive values verbatim, while 0 is
+ * normalized back to its 300 s default (`Number(...) || SOCKET_TIMEOUT`
+ * in imap-flow.js) — hence a large finite value instead of 0, and never a
+ * post-construction property assignment: the same property also arms the
+ * IDLE continuation timer in commands/idle.js, so zeroing it would kill
+ * real IDLE ~immediately on any server whose "+" is not instant.
+ * At 24 h that continuation timer is harmless, and the inactivity
+ * watchdog's NOOP-break/re-idle wake on a quiet-but-healthy IDLE shrinks
+ * to ~1/day. Dead-peer detection on the watcher connection then relies
+ * on TCP keepalive (ImapFlow's configureSocket sets a 5 s keepalive) plus
+ * its FIN/RST handlers and the watcher's abort/force-close at shutdown;
+ * polling on the shared connection is unaffected throughout. 24 h sits
+ * far below Node's 2^31-1 timer limit, so every dist consumer (watchdog
+ * arm, IDLE continuation, throttle cap) handles it safely.
+ */
+export const WATCHER_SOCKET_TIMEOUT_MS = 86_400_000;
+
+/** Default base/cap for the dedicated IDLE watcher reconnect backoff (plus up to 50% jitter). */
+export const WATCH_RECONNECT_BASE_MS = 1_000;
+export const WATCH_RECONNECT_MAX_MS = 30_000;
+/**
+ * An idle() session at least this long resets the watcher backoff to its
+ * base; a shorter settle sleeps the current backoff before re-idling (see
+ * runWatcher). The 30 s threshold keeps a server that ends IDLE every
+ * ~1 s from being reset to a ~1 STATUS/s/stream cadence forever: its
+ * settles keep sleeping the (doubling, capped) backoff instead.
+ */
+export const WATCH_IDLE_RESET_MS = 30_000;
+
+/**
+ * IDLE availability exactly as the ImapFlow 2.12.2 dist computes it
+ * (`hasCapability(connection, 'IDLE')` in tools.js): a plain `IDLE`
+ * capability token, or IDLE folded into an active IMAP4rev2 session
+ * (tools.js isRev2Active — enabled `IMAP4REV2`, or `IMAP4rev2` advertised
+ * without `IMAP4rev1` — and `IDLE` is in IMAP4REV2_FOLDED_CAPABILITIES).
+ * Pure helper over the client's capability/enabled collections (the dist
+ * stores rev1/rev2 tokens as `IMAP4rev1`/`IMAP4rev2`); never throws.
+ */
+export function hasIdleCapability(client: {
+  capabilities?: { has(name: string): boolean } | null;
+  enabled?: { has(name: string): boolean } | null;
+}): boolean {
+  try {
+    const capabilities = client?.capabilities;
+    if (capabilities?.has?.('IDLE')) return true;
+    const enabled = client?.enabled;
+    if (enabled?.has?.('IMAP4REV2')) return true;
+    if (capabilities?.has?.('IMAP4rev2') && !capabilities?.has?.('IMAP4rev1')) return true;
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function positiveMsOption(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function buildImapClient(
+  _account: string,
+  config: AccountConfig,
+  auth: ResolvedAuth,
+  options?: { disableAutoIdle?: boolean; socketTimeout?: number },
+): ImapClient {
   const imapAuth =
     auth.method === 'password'
       ? { user: auth.user, pass: auth.password ?? '' }
       : { user: auth.user, accessToken: auth.accessToken ?? '' };
-  return new ImapFlow({
+  const client = new ImapFlow({
     host: config.imap.host,
     port: config.imap.port,
     secure: config.imap.secure,
     auth: imapAuth,
     logger: false,
-    socketTimeout: IMAP_SOCKET_TIMEOUT_MS,
+    // Shared client: the pinned 300 s inactivity watchdog. Watcher client:
+    // the caller passes WATCHER_SOCKET_TIMEOUT_MS via options. The value is
+    // set only here, in the constructor — constructed instances are never
+    // mutated (the same property arms the IDLE continuation timer).
+    socketTimeout: options?.socketTimeout ?? IMAP_SOCKET_TIMEOUT_MS,
+    // Only the dedicated watcher client sets this (verified against the
+    // ImapFlow 2.12.2 dist): with auto-IDLE enabled a second idle() call
+    // while auto-IDLE runs returns immediately (imap-flow.js idle(),
+    // "if (!this.idling)"), which would hot-loop a manual idle loop, and
+    // autoidle() would race the manual loop for the connection. The shared
+    // cached client keeps the library default unchanged.
+    ...(options?.disableAutoIdle ? { disableAutoIdle: true } : {}),
   });
+  return client;
 }
 
 function buildSmtpTransport(_account: string, config: AccountConfig, auth: ResolvedAuth): Mailer {
@@ -335,6 +443,26 @@ function buildSmtpTransport(_account: string, config: AccountConfig, auth: Resol
   });
 }
 
+/** One refcounted dedicated IDLE watcher per (account, mailbox) — see MailService.watchMailbox. */
+interface WatchEntry {
+  account: string;
+  mailbox: string;
+  /** Wake callbacks by identity, with a subscription count per callback. */
+  subscriptions: Map<() => void, number>;
+  stopped: boolean;
+  /** Terminal quiet stop (no IDLE capability / mailbox not found): the entry stays until refs reach 0. */
+  terminal: boolean;
+  currentClient: ImapClient | null;
+  backoffMs: number;
+  /**
+   * Per-entry stop signal, aborted by stopWatcher()/close(). Sleeps and the
+   * idle race listen on this signal and remove their listener on settle, so
+   * no per-iteration reaction is retained on any long-lived promise.
+   */
+  controller: AbortController;
+  task: Promise<void>;
+}
+
 export class MailService {
   private readonly config: Config;
   private readonly env: NodeJS.ProcessEnv;
@@ -343,10 +471,18 @@ export class MailService {
   private readonly auditLog: NonNullable<MailServiceOptions['auditLog']>;
   private readonly fetchImpl: typeof fetch;
   private readonly secrets: string[];
+  private readonly watchBackoffBaseMs: number;
+  private readonly watchBackoffMaxMs: number;
+  private readonly watchIdleResetMs: number;
+  private readonly watchRandom: () => number;
 
   private readonly imapClients = new Map<string, Promise<ImapClient>>();
   private readonly mailers = new Map<string, Mailer>();
   private readonly tokenCache = new Map<string, { token: string; expiresAt: number }>();
+  private readonly watchers = new Map<string, WatchEntry>();
+  /** Clients already force-closed by the watcher teardown path (dedupe close/logout per client). */
+  private readonly closedWatchClients = new WeakSet<object>();
+  private serviceClosed = false;
 
   constructor(options: MailServiceOptions) {
     this.config = options.config;
@@ -359,6 +495,13 @@ export class MailService {
         process.stderr.write(`${line}\n`);
       });
     this.fetchImpl = options.fetchImpl ?? ((...args) => globalThis.fetch(...args));
+    this.watchBackoffBaseMs = positiveMsOption(options.watchBackoffBaseMs, WATCH_RECONNECT_BASE_MS);
+    this.watchBackoffMaxMs = Math.max(
+      this.watchBackoffBaseMs,
+      positiveMsOption(options.watchBackoffMaxMs, WATCH_RECONNECT_MAX_MS),
+    );
+    this.watchIdleResetMs = positiveMsOption(options.watchIdleResetMs, WATCH_IDLE_RESET_MS);
+    this.watchRandom = options.watchRandom ?? Math.random;
 
     const values = new Set<string>();
     for (const account of Object.values(this.config.accounts)) {
@@ -744,6 +887,280 @@ export class MailService {
     }
   }
 
+  /**
+   * Subscribe to push wakes for one (account, mailbox) via a dedicated,
+   * read-only IDLE watcher connection (never the shared cached connection,
+   * never held under the shared mailbox lock). Synchronous and never
+   * throws: an unknown account, an invalid mailbox, a missing IDLE
+   * capability or any watcher failure simply means no wakes — callers keep
+   * polling. Subscriptions for the same key share one watcher client
+   * (refcounted here); the returned unsubscribe is idempotent and stops
+   * the watcher when the last reference goes away. Wake callbacks carry
+   * no mail content.
+   *
+   * Terminal entries: when a watcher stops terminally (missing IDLE
+   * capability, mailbox not found, or missing client methods), its entry
+   * stays in the registry until every reference drains. Later joiners on
+   * the same key attach to that terminal entry and get no wakes (and no
+   * watcher restart) until the last reference goes away and a fresh entry
+   * can start — polling remains the fallback throughout.
+   */
+  watchMailbox(account: string, mailbox: string, onWake: () => void): () => void {
+    if (this.serviceClosed) return () => undefined;
+    try {
+      assertMailbox(mailbox);
+    } catch {
+      return () => undefined;
+    }
+    if (typeof onWake !== 'function') return () => undefined;
+    if (!Object.prototype.hasOwnProperty.call(this.config.accounts, account)) return () => undefined;
+    const key = JSON.stringify([account, mailbox]);
+    let entry = this.watchers.get(key);
+    if (!entry) {
+      entry = {
+        account,
+        mailbox,
+        subscriptions: new Map(),
+        stopped: false,
+        terminal: false,
+        currentClient: null,
+        backoffMs: this.watchBackoffBaseMs,
+        controller: new AbortController(),
+        task: Promise.resolve(),
+      };
+      this.watchers.set(key, entry);
+      entry.task = this.runWatcher(entry).catch(() => undefined);
+    }
+    entry.subscriptions.set(onWake, (entry.subscriptions.get(onWake) ?? 0) + 1);
+    let released = false;
+    const current = entry;
+    return () => {
+      if (released) return;
+      released = true;
+      const remaining = (current.subscriptions.get(onWake) ?? 0) - 1;
+      if (remaining > 0) {
+        current.subscriptions.set(onWake, remaining);
+        return;
+      }
+      current.subscriptions.delete(onWake);
+      if (current.subscriptions.size > 0) return;
+      if (this.watchers.get(key) === current) {
+        this.watchers.delete(key);
+      }
+      this.stopWatcher(current);
+    };
+  }
+
+  private stopWatcher(entry: WatchEntry): void {
+    entry.stopped = true;
+    entry.controller.abort();
+    const client = entry.currentClient;
+    if (client) void this.closeWatchClient(client);
+  }
+
+  private notifyWatch(entry: WatchEntry): void {
+    if (entry.stopped || entry.terminal) return;
+    for (const callback of [...entry.subscriptions.keys()]) {
+      try {
+        callback();
+      } catch {
+        // A throwing subscriber must not break the watcher or other subscribers.
+      }
+    }
+  }
+
+  /**
+   * Force close first: closing the client schedules any pending IDLE to
+   * break, but loop-level promptness on shutdown comes from the watcher's
+   * AbortController race (runWatcher), not from close() settling. Logout
+   * after the close is then a swallowed no-op; all errors are swallowed.
+   */
+  private async closeWatchClient(client: ImapClient): Promise<void> {
+    if (this.closedWatchClients.has(client)) return;
+    this.closedWatchClients.add(client);
+    try {
+      client.close?.();
+    } catch {
+      // Swallow: teardown must never throw into subscriptions.
+    }
+    try {
+      await client.logout?.();
+    } catch {
+      // Swallow: closing an already-closed connection is expected here.
+    }
+  }
+
+  private interruptibleWatchSleep(entry: WatchEntry, ms: number): Promise<void> {
+    if (ms <= 0 || entry.stopped) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const signal = entry.controller.signal;
+      if (signal.aborted) {
+        resolve();
+        return;
+      }
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, ms);
+      signal.addEventListener('abort', finish, { once: true });
+    });
+  }
+
+  /** Jittered current backoff, then doubles the base for the next failure (capped). */
+  private nextWatchBackoff(entry: WatchEntry): number {
+    const wait = jitteredBackoff(entry.backoffMs, this.watchRandom);
+    entry.backoffMs = Math.min(entry.backoffMs * 2, this.watchBackoffMaxMs);
+    return wait;
+  }
+
+  /**
+   * Dedicated-watcher loop for one entry. Verified ImapFlow pattern
+   * (dist 2.12.2): the client is built with disableAutoIdle, mailboxOpen
+   * SELECTs/EXAMINEs the mailbox read-only, then `await client.idle()`
+   * blocks until IDLE ends (commands/idle.js runIdle via run('IDLE')).
+   * Untagged EXISTS arriving during IDLE is emitted as the 'exists' event
+   * (imap-flow.js untaggedExists) and wakes subscribers immediately.
+   * Each idle() settle also wakes. A settle shorter than the reset
+   * threshold (30 s by default; server ends IDLE at once, or a second
+   * idle() while already idling returns immediately — imap-flow.js idle())
+   * sleeps the current backoff instead of hot-looping; only a settle at
+   * or beyond the threshold resets the backoff to its base.
+   */
+  private async runWatcher(entry: WatchEntry): Promise<void> {
+    try {
+      while (!entry.stopped && !entry.terminal) {
+        let client: ImapClient | undefined;
+        let sessionError = false;
+        let failed = false;
+        try {
+          const config = this.account(entry.account);
+          const auth = await this.resolveAuth(entry.account, config.imap.auth);
+          if (entry.stopped) break;
+          client = this.imapFactory(entry.account, config, auth, {
+            disableAutoIdle: true,
+            socketTimeout: WATCHER_SOCKET_TIMEOUT_MS,
+          });
+          entry.currentClient = client;
+          const sessionClient = client;
+          if (
+            typeof sessionClient.on !== 'function' ||
+            typeof sessionClient.connect !== 'function' ||
+            typeof sessionClient.idle !== 'function' ||
+            typeof sessionClient.mailboxOpen !== 'function'
+          ) {
+            entry.terminal = true;
+            break;
+          }
+          try {
+            sessionClient.on('exists', () => {
+              this.notifyWatch(entry);
+            });
+          } catch {
+            entry.terminal = true;
+            break;
+          }
+          try {
+            sessionClient.on('error', () => {
+              sessionError = true;
+              this.notifyWatch(entry);
+            });
+          } catch {
+            entry.terminal = true;
+            break;
+          }
+          await sessionClient.connect();
+          if (entry.stopped) break;
+          if (!hasIdleCapability(sessionClient)) {
+            entry.terminal = true;
+            break;
+          }
+          await sessionClient.mailboxOpen(entry.mailbox, { readOnly: true });
+          if (entry.stopped) break;
+          while (!entry.stopped) {
+            const startedAt = Date.now();
+            const idlePromise = Promise.resolve().then(() => sessionClient.idle());
+            type IdleOutcome =
+              | { kind: 'value'; value: boolean | undefined }
+              | { kind: 'error'; error: unknown }
+              | { kind: 'stopped' };
+            // Race idle() against the entry's AbortSignal (mirroring
+            // sleepWithWake in events.ts): the abort listener is removed on
+            // settle, so iterations retain nothing on the long-lived
+            // signal. idle() itself may keep running on a client being
+            // closed — its handlers below finish as no-ops, so a late
+            // rejection is still handled, never unhandled.
+            const outcome: IdleOutcome = await new Promise<IdleOutcome>((resolveRace) => {
+              let settled = false;
+              const signal = entry.controller.signal;
+              const finish = (result: IdleOutcome): void => {
+                if (settled) return;
+                settled = true;
+                signal.removeEventListener('abort', onAbort);
+                resolveRace(result);
+              };
+              const onAbort = (): void => finish({ kind: 'stopped' });
+              if (signal.aborted) {
+                finish({ kind: 'stopped' });
+                // Still observe idlePromise so a late rejection is handled.
+                void idlePromise.then(
+                  () => undefined,
+                  () => undefined,
+                );
+                return;
+              }
+              signal.addEventListener('abort', onAbort, { once: true });
+              void idlePromise.then(
+                (value): void => finish({ kind: 'value', value }),
+                (error: unknown): void => finish({ kind: 'error', error }),
+              );
+            });
+            if (outcome.kind === 'stopped' || entry.stopped) break;
+            if (outcome.kind === 'error') throw outcome.error;
+            if (sessionError) throw new Error('Mailbox watcher connection error event');
+            if (outcome.value === false) throw new Error('Mailbox watcher IDLE failed');
+            this.notifyWatch(entry);
+            const elapsed = Date.now() - startedAt;
+            if (elapsed >= this.watchIdleResetMs) {
+              entry.backoffMs = this.watchBackoffBaseMs;
+            } else {
+              await this.interruptibleWatchSleep(entry, this.nextWatchBackoff(entry));
+            }
+          }
+        } catch (error) {
+          if (entry.stopped) {
+            failed = false;
+          } else if (isMailboxNotFound(error)) {
+            entry.terminal = true;
+          } else {
+            failed = true;
+          }
+        } finally {
+          if (client) {
+            if (entry.currentClient === client) entry.currentClient = null;
+            await this.closeWatchClient(client);
+          }
+        }
+        if (entry.stopped || entry.terminal) break;
+        if (failed) {
+          await this.interruptibleWatchSleep(entry, this.nextWatchBackoff(entry));
+        }
+      }
+    } catch {
+      // The watcher task must never reject into subscriptions or close().
+    } finally {
+      const client = entry.currentClient;
+      if (client) {
+        entry.currentClient = null;
+        void this.closeWatchClient(client);
+      }
+    }
+  }
+
   async readMessage(account: string, mailbox: string, uid: number): Promise<ReadMessageResult> {
     assertMailbox(mailbox);
     if (!Number.isSafeInteger(uid) || uid <= 0) {
@@ -1019,7 +1436,19 @@ export class MailService {
   }
 
   async close(): Promise<void> {
+    this.serviceClosed = true;
     const closers: Array<Promise<unknown>> = [];
+    // Stop every dedicated IDLE watcher too: aborting its controller
+    // wakes idle/backoff awaits, and the client is force-closed.
+    const watcherEntries = [...this.watchers.values()];
+    this.watchers.clear();
+    for (const entry of watcherEntries) {
+      entry.stopped = true;
+      entry.controller.abort();
+      const client = entry.currentClient;
+      if (client) closers.push(this.closeWatchClient(client));
+      closers.push(entry.task);
+    }
     for (const pending of this.imapClients.values()) {
       closers.push(
         pending.then(

@@ -1,7 +1,11 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { loadConfig } from '../src/config';
 import {
   clampHeartbeat,
   decodeCursor,
@@ -13,7 +17,7 @@ import {
   EMAIL_RECEIVED_DESCRIPTOR,
   type EventMailSource,
 } from '../src/events';
-import type { WatchedMessageMeta } from '../src/mail';
+import { MailService, WATCHER_SOCKET_TIMEOUT_MS, type ImapClient, type WatchedMessageMeta } from '../src/mail';
 import { ModernProtocolTransport } from '../src/modern-protocol';
 import { createServer, SERVER_NAME, SERVER_VERSION, type ServerMailService } from '../src/server';
 
@@ -42,6 +46,34 @@ class FakeMail implements EventMailSource {
   failSnapshots = 0;
   /** watchSnapshot/listMailSince fail permanently as mailbox-not-found. */
   missingMailbox = false;
+  /** Total listMailSince calls (polls) so far, for wake/no-spin assertions. */
+  pollCount = 0;
+  /** Every watchMailbox subscription call, in order. */
+  watchCalls: Array<{ account: string; mailbox: string }> = [];
+  /** Every watcher unsubscribe invocation, in order. */
+  unwatchCalls: Array<{ account: string; mailbox: string }> = [];
+  private readonly watchers = new Map<string, Set<() => void>>();
+
+  watchMailbox(account: string, mailbox: string, onWake: () => void): () => void {
+    this.watchCalls.push({ account, mailbox });
+    const key = JSON.stringify([account, mailbox]);
+    const registered = this.watchers.get(key) ?? new Set<() => void>();
+    registered.add(onWake);
+    this.watchers.set(key, registered);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.unwatchCalls.push({ account, mailbox });
+      registered.delete(onWake);
+    };
+  }
+
+  /** Fire every wake callback registered for (account, mailbox), like an IDLE EXISTS would. */
+  wake(account = 'work', mailbox = 'INBOX'): void {
+    const registered = this.watchers.get(JSON.stringify([account, mailbox]));
+    for (const onWake of [...(registered ?? [])]) onWake();
+  }
 
   accounts(): string[] {
     return ['work'];
@@ -68,6 +100,7 @@ class FakeMail implements EventMailSource {
     afterUid: number,
     limit = 50,
   ): Promise<{ uidValidity: number; uidNext: number; messages: WatchedMessageMeta[]; hasMore: boolean; scannedThrough: number | null }> {
+    this.pollCount++;
     if (this.nextListError !== null) {
       const error = this.nextListError;
       this.nextListError = null;
@@ -260,6 +293,8 @@ describe('cursor / filter helpers', () => {
     expect(jitteredBackoff(100, () => 0.5)).toBe(125);
     expect(jitteredBackoff(100, () => 1)).toBe(150);
     expect(jitteredBackoff(0, () => 1)).toBe(0);
+    // Shared implementation guard: a NaN roll maps to 0, never to a NaN delay.
+    expect(jitteredBackoff(100, () => Number.NaN)).toBe(100);
   });
 
   it('documents the concurrent-stream cap constant', () => {
@@ -1254,5 +1289,303 @@ describe('events/stream lifecycle', () => {
     );
     await peer.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 84 } });
     await waitForStreamCount(harness, 0);
+  });
+});
+
+describe('IDLE wake delivery', () => {
+  async function waitForCondition(predicate: () => boolean, label: string): Promise<void> {
+    const deadline = Date.now() + 3000;
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+      await sleepMs(2);
+    }
+  }
+
+  async function openStream(peer: RawPeer, id: number, mailbox = 'INBOX'): Promise<void> {
+    await peer.send({
+      jsonrpc: '2.0',
+      id,
+      method: 'events/stream',
+      params: { ...ENVELOPE, name: 'email.received', arguments: { account: 'work', mailbox }, cursor: null, heartbeatMs: 10_000 },
+    });
+    await peer.waitFor(
+      (msg) => msg.method === 'notifications/events/active' && ((msg.params as JsonRpc)._meta as JsonRpc)?.['io.modelcontextprotocol/subscriptionId'] === id,
+      `active for stream ${id}`,
+    );
+  }
+
+  it('a wake delivers promptly even with a huge poll interval (IDLE accelerates, polling is the safety net)', async () => {
+    const fake = new FakeMail();
+    fake.add(makeMeta(1));
+    const harness = await makeHarness(fake, { pollIntervalMs: 60_000, heartbeatMs: 10_000 });
+    const { peer } = harness;
+    await openStream(peer, 90);
+    await waitForCondition(() => fake.watchCalls.length === 1, 'watcher subscribed');
+    await waitForCondition(() => fake.pollCount >= 1, 'first poll done');
+
+    fake.add(makeMeta(2));
+    const startedAt = Date.now();
+    fake.wake();
+    await peer.waitFor(
+      (msg) => msg.method === 'notifications/events/event' && (msg.params as JsonRpc).eventId === 'email.received:work:INBOX:4242:2',
+      'wake-delivered event for uid 2',
+    );
+    expect(Date.now() - startedAt).toBeLessThan(3_000);
+    expect(fake.watchCalls).toEqual([{ account: 'work', mailbox: 'INBOX' }]);
+
+    await peer.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 90 } });
+    await waitForStreamCount(harness, 0);
+    expect(fake.unwatchCalls).toEqual([{ account: 'work', mailbox: 'INBOX' }]);
+  });
+
+  it('wake registry: one watchMailbox per (account, mailbox), fanned out, unsubscribed at the last stream', async () => {
+    const fake = new FakeMail();
+    fake.add(makeMeta(1));
+    const harness = await makeHarness(fake, { pollIntervalMs: 60_000, heartbeatMs: 10_000 });
+    const { peer } = harness;
+    await openStream(peer, 100, 'INBOX');
+    await openStream(peer, 101, 'INBOX');
+    await openStream(peer, 102, 'Archive');
+    await waitForCondition(() => fake.watchCalls.length === 2, 'one watcher per mailbox key');
+    expect(fake.watchCalls.filter((call) => call.mailbox === 'INBOX')).toHaveLength(1);
+    expect(fake.watchCalls.filter((call) => call.mailbox === 'Archive')).toHaveLength(1);
+    await waitForStreamCount(harness, 3);
+
+    fake.add(makeMeta(2));
+    fake.wake('work', 'INBOX');
+    await peer.waitFor(
+      (msg) => msg.method === 'notifications/events/event' && ((msg.params as JsonRpc)._meta as JsonRpc)?.['io.modelcontextprotocol/subscriptionId'] === 100,
+      'event on first INBOX stream',
+    );
+    await peer.waitFor(
+      (msg) => msg.method === 'notifications/events/event' && ((msg.params as JsonRpc)._meta as JsonRpc)?.['io.modelcontextprotocol/subscriptionId'] === 101,
+      'event on second INBOX stream',
+    );
+    await sleepMs(80);
+    expect(notifications(peer, 'notifications/events/event', 102)).toHaveLength(0);
+
+    await peer.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 100 } });
+    await waitForStreamCount(harness, 2);
+    expect(fake.unwatchCalls).toHaveLength(0);
+
+    await peer.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 101 } });
+    await waitForStreamCount(harness, 1);
+    await waitForCondition(() => fake.unwatchCalls.filter((call) => call.mailbox === 'INBOX').length === 1, 'INBOX watcher unsubscribed');
+
+    await peer.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 102 } });
+    await waitForStreamCount(harness, 0);
+    expect(fake.unwatchCalls.filter((call) => call.mailbox === 'Archive')).toHaveLength(1);
+  });
+
+  it('a source without watchMailbox still delivers via polling', async () => {
+    const fake = new FakeMail();
+    fake.add(makeMeta(1));
+    // Omit the optional watcher entirely (own property shadows the class method).
+    (fake as unknown as { watchMailbox?: unknown }).watchMailbox = undefined;
+    const harness = await makeHarness(fake);
+    const { peer } = harness;
+    await peer.send({
+      jsonrpc: '2.0',
+      id: 110,
+      method: 'events/stream',
+      params: { ...ENVELOPE, name: 'email.received', arguments: { account: 'work' }, cursor: null, heartbeatMs: 50 },
+    });
+    await peer.waitFor(
+      (msg) => msg.method === 'notifications/events/active' && ((msg.params as JsonRpc)._meta as JsonRpc)?.['io.modelcontextprotocol/subscriptionId'] === 110,
+      'active without watcher',
+    );
+    fake.add(makeMeta(2));
+    await peer.waitFor(
+      (msg) => msg.method === 'notifications/events/event' && (msg.params as JsonRpc).eventId === 'email.received:work:INBOX:4242:2',
+      'polling-delivered event for uid 2',
+    );
+    expect(fake.watchCalls).toHaveLength(0);
+    await peer.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 110 } });
+    await waitForStreamCount(harness, 0);
+  });
+
+  it('wakes with no new mail cause no phantom events and no poll spin', async () => {
+    const fake = new FakeMail();
+    fake.add(makeMeta(1));
+    const harness = await makeHarness(fake, { pollIntervalMs: 60_000, heartbeatMs: 10_000 });
+    const { peer } = harness;
+    await openStream(peer, 120);
+    await waitForCondition(() => fake.watchCalls.length === 1, 'watcher subscribed');
+    await waitForCondition(() => fake.pollCount >= 1, 'first poll done');
+    await sleepMs(50);
+    const baseline = fake.pollCount;
+
+    fake.wake();
+    fake.wake();
+    fake.wake();
+    await waitForCondition(() => fake.pollCount > baseline, 'wake-triggered poll');
+    await sleepMs(150);
+    expect(fake.pollCount - baseline).toBeLessThanOrEqual(2);
+    expect(notifications(peer, 'notifications/events/event', 120)).toHaveLength(0);
+
+    await peer.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 120 } });
+    await waitForStreamCount(harness, 0);
+    expect(fake.unwatchCalls).toHaveLength(1);
+  });
+
+  it('composed: real MailService watcher exists wake delivers without waiting for the poll interval', async () => {
+    // One fake IMAP factory serves both client roles the real MailService
+    // builds: the shared cached client (no 4th factory arg; used for
+    // watchSnapshot/listMailSince) and the dedicated watcher client
+    // ({disableAutoIdle, socketTimeout: WATCHER_SOCKET_TIMEOUT_MS}; used for connect/on/idle/
+    // mailboxOpen). Both read the same mailbox state.
+    const state = {
+      uidValidity: 4242,
+      uidNext: 1,
+      messages: [] as Array<{
+        uid: number;
+        envelope: { subject: string; from: Array<{ address: string }>; date: Date; messageId: string };
+        flags: string[];
+        internalDate: Date;
+      }>,
+    };
+    const factoryOptions: Array<{ disableAutoIdle?: boolean; socketTimeout?: number } | undefined> = [];
+    const watcherClients: ComposedClient[] = [];
+    function makeComposedClient() {
+      const listeners = new Map<string, Array<(...args: Array<unknown>) => void>>();
+      let idleResolve: ((value?: boolean | undefined) => void) | null = null;
+      const settleIdle = (): void => {
+        idleResolve?.(undefined);
+        idleResolve = null;
+      };
+      const client = {
+        connect: vi.fn().mockResolvedValue(undefined),
+        logout: vi.fn().mockImplementation(async () => {
+          settleIdle();
+        }),
+        close: vi.fn(() => {
+          settleIdle();
+        }),
+        idle: vi.fn(
+          () =>
+            new Promise<boolean | undefined>((resolve) => {
+              idleResolve = resolve;
+            }),
+        ),
+        mailboxOpen: vi.fn().mockResolvedValue({ path: 'INBOX', exists: 0 }),
+        on: vi.fn((event: string, callback: (...args: Array<unknown>) => void) => {
+          const registered = listeners.get(event) ?? [];
+          registered.push(callback);
+          listeners.set(event, registered);
+          return client;
+        }),
+        emit(event: string, ...args: Array<unknown>): void {
+          for (const callback of [...(listeners.get(event) ?? [])]) callback(...args);
+        },
+        capabilities: new Map<string, boolean | number>([['IDLE', true]]),
+        enabled: new Set<string>(),
+        getMailboxLock: vi.fn().mockResolvedValue({ path: 'INBOX', release: vi.fn() }),
+        status: vi
+          .fn()
+          .mockImplementation(async () => ({
+            path: 'INBOX',
+            messages: state.messages.length,
+            uidNext: state.uidNext,
+            uidValidity: BigInt(state.uidValidity),
+          })),
+        fetch: vi.fn(async function* (range: string) {
+          const [from, to] = range.split(':').map(Number) as [number, number];
+          for (const message of state.messages) {
+            if (message.uid >= from && message.uid <= to) yield message;
+          }
+        }),
+      };
+      return client;
+    }
+    type ComposedClient = ReturnType<typeof makeComposedClient>;
+
+    const directory = mkdtempSync(join(tmpdir(), 'email-mcp-composed-'));
+    const configFile = join(directory, 'config.json');
+    writeFileSync(
+      configFile,
+      JSON.stringify({
+        accounts: {
+          work: {
+            imap: { host: 'imap.example.com', port: 993, secure: true, auth: { method: 'password', user: 'identity@example.com', passwordEnv: 'WORK_IMAP_PASSWORD' } },
+            smtp: { host: 'smtp.example.com', port: 465, secure: true, auth: { method: 'password', user: 'identity@example.com', passwordEnv: 'WORK_SMTP_PASSWORD' } },
+          },
+        },
+        security: { send: { allow: ['allowed@example.com'] } },
+      }),
+    );
+    const env = { WORK_IMAP_PASSWORD: 'composed-imap-secret', WORK_SMTP_PASSWORD: 'composed-smtp-secret' };
+    const service = new MailService({
+      config: loadConfig({ configPath: configFile, env }),
+      env,
+      auditLog: () => undefined,
+      imapFactory: (_account, _config, _auth, options) => {
+        factoryOptions.push(options);
+        const client = makeComposedClient();
+        if (options?.disableAutoIdle) watcherClients.push(client);
+        return client as unknown as ImapClient;
+      },
+      smtpFactory: () => ({ sendMail: vi.fn(), close: vi.fn() }) as never,
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const peer = new RawPeer(clientTransport);
+    const { server, events } = createServer({
+      service: service as unknown as ServerMailService,
+      events: { pollIntervalMs: 60_000, heartbeatMs: 10_000, minHeartbeatMs: 10, maxHeartbeatMs: 60_000, maxBackoffMs: 100 },
+    });
+    await server.connect(new ModernProtocolTransport(serverTransport, { name: 'email-mcp', version: '0.1.0' }));
+    await clientTransport.start();
+    try {
+      await peer.send({
+        jsonrpc: '2.0',
+        id: 130,
+        method: 'events/stream',
+        params: { ...ENVELOPE, name: 'email.received', arguments: { account: 'work' }, cursor: null, heartbeatMs: 10_000 },
+      });
+      await peer.waitFor(
+        (msg) => msg.method === 'notifications/events/active' && ((msg.params as JsonRpc)._meta as JsonRpc)?.['io.modelcontextprotocol/subscriptionId'] === 130,
+        'composed active',
+      );
+      await waitForCondition(() => (watcherClients[0]?.idle.mock.calls.length ?? 0) >= 1, 'composed watcher idle started');
+      // Shared client built without watcher options; watcher client with both.
+      expect(factoryOptions).toContain(undefined);
+      expect(factoryOptions).toContainEqual({
+        disableAutoIdle: true,
+        socketTimeout: WATCHER_SOCKET_TIMEOUT_MS,
+      });
+
+      state.messages.push({
+        uid: 1,
+        envelope: {
+          subject: 'Composed arrival',
+          from: [{ address: 'alice@example.com' }],
+          date: new Date('2026-02-19T15:30:00.000Z'),
+          messageId: '<composed@example.com>',
+        },
+        flags: [],
+        internalDate: new Date('2026-02-19T15:30:00.000Z'),
+      });
+      state.uidNext = 2;
+      const startedAt = Date.now();
+      watcherClients[0]?.emit('exists', { path: 'INBOX', count: 1, prevCount: 0 });
+      const event = await peer.waitFor(
+        (msg) => msg.method === 'notifications/events/event' && (msg.params as JsonRpc).eventId === 'email.received:work:INBOX:4242:1',
+        'composed watcher-delivered event uid 1',
+        3_000,
+      );
+      expect(Date.now() - startedAt).toBeLessThan(3_000);
+      expect((event.params as JsonRpc).data).toMatchObject({ uid: 1, subject: 'Composed arrival', from: 'alice@example.com' });
+
+      await peer.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 130 } });
+      const deadline = Date.now() + 3_000;
+      while (events.activeStreamCount() !== 0 && Date.now() < deadline) await sleepMs(2);
+      expect(events.activeStreamCount()).toBe(0);
+      await waitForCondition(() => (watcherClients[0]?.close.mock.calls.length ?? 0) === 1, 'composed watcher closed once');
+    } finally {
+      await server.close().catch(() => undefined);
+      await clientTransport.close().catch(() => undefined);
+      await service.close().catch(() => undefined);
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });
