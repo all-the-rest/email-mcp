@@ -15,7 +15,7 @@ import { registerModernProtocol } from './modern-protocol.js';
 import { registerEvents, type EventMailSource, type EventsHandle, type EventsOptions } from './events.js';
 
 export const SERVER_NAME = 'email-mcp';
-export const SERVER_VERSION = '0.2.0';
+export const SERVER_VERSION = '0.2.1';
 
 /**
  * Structural service surface the factory needs (tools + events). The real
