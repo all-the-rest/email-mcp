@@ -9,6 +9,8 @@ import type {
   MessageMeta,
   MoveResult,
   ReadMessageResult,
+  ReplyDraftInput,
+  ReplyDraftResult,
   SearchOptions,
   SendResult,
 } from './mail.js';
@@ -26,6 +28,7 @@ export interface ToolMailService {
   searchMessages(account: string, options?: SearchOptions): Promise<MessageMeta[]>;
   readMessage(account: string, mailbox: string, uid: number): Promise<ReadMessageResult>;
   createDraft(account: string, message: MessageInput): Promise<CreateDraftResult>;
+  createReplyDraft(account: string, mailbox: string, uid: number, input: ReplyDraftInput): Promise<ReplyDraftResult>;
   sendMessage(account: string, message: MessageInput, dryRun?: boolean): Promise<SendResult>;
   setFlags(
     account: string,
@@ -154,6 +157,39 @@ export function registerTools(server: McpServer, service: ToolMailService): void
     async (args) => {
       try {
         return ok(await service.createDraft(args.account, args));
+      } catch (error) {
+        return fail(error, service);
+      }
+    },
+  );
+
+  server.registerTool(
+    'create_reply_draft',
+    {
+      description:
+        'Create a reply DRAFT to an existing message (by mailbox + UID) in the account drafts folder with In-Reply-To/References threading headers; it never sends anything (no SMTP). To is the original sender(s); subject defaults to "Re: …", the original text is quoted by default (quote=false disables), and includeCc=true additionally copies the original Cc minus the account own address and the sender. Recipient policy applies like create_draft (security.send.applyToDrafts, allowSelf covers self-replies). Use send_message to actually send a reply.',
+      inputSchema: {
+        account,
+        mailbox,
+        uid,
+        text: z.string().describe('Reply text'),
+        html: z.string().optional().describe('Optional HTML version of the reply'),
+        subject: z.string().max(2000).optional().describe('Subject override; defaults to "Re: <original subject>"'),
+        includeCc: z.boolean().default(false).describe('Copy the original Cc (minus own address and sender) into the reply draft'),
+        quote: z.boolean().default(true).describe('Append the original message text as a quoted block'),
+      },
+    },
+    async (args) => {
+      try {
+        return ok(
+          await service.createReplyDraft(args.account, args.mailbox, args.uid, {
+            text: args.text,
+            html: args.html,
+            subject: args.subject,
+            includeCc: args.includeCc,
+            quote: args.quote,
+          }),
+        );
       } catch (error) {
         return fail(error, service);
       }

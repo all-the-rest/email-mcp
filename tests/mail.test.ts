@@ -48,6 +48,7 @@ function makeConfig(overrides: {
   allow?: Config['security']['send']['allow'];
   applyToDrafts?: boolean;
   allowSelf?: boolean;
+  recipientLists?: Record<string, string[]>;
   user?: string;
   allowDelete?: boolean;
   imapHost?: string;
@@ -83,6 +84,7 @@ function makeConfig(overrides: {
           allow: overrides.allow ?? ['allowed@example.com'],
           applyToDrafts: overrides.applyToDrafts ?? true,
           allowSelf: overrides.allowSelf ?? false,
+          ...(overrides.recipientLists ? { recipientLists: overrides.recipientLists } : {}),
         },
       },
     }),
@@ -402,6 +404,390 @@ describe('MailService.createDraft', () => {
     expect(result.folder).toBe('Drafts');
     expect(imap.append).toHaveBeenCalledTimes(1);
     expect(result.preview.decisions[0]).toMatchObject({ allowed: true, reason: 'allow:self' });
+  });
+});
+
+describe('MailService.createReplyDraft', () => {
+  function originalSource(body = 'Hello Alice\r\nSecond line'): Buffer {
+    return Buffer.from(
+      ['From: alice@example.org', 'Subject: Report', 'Message-ID: <m1@example.org>', '', body].join('\r\n') + '\r\n',
+    );
+  }
+
+  function setupReply(
+    configOverrides: Parameters<typeof makeConfig>[0],
+    options: { envelope?: Record<string, unknown>; source?: Buffer } = {},
+  ) {
+    const { service, imap, mailer, smtpFactory } = makeService(makeConfig(configOverrides));
+    const envelope = {
+      subject: 'Report',
+      from: [{ name: 'Alice', address: 'alice@example.org' }],
+      cc: [{ address: 'identity@example.com' }, { address: 'carol@example.org' }, { address: 'alice@example.org' }],
+      // Bare (unbracketed) on purpose: the reply draft must bracket-normalize it.
+      messageId: 'm1@example.org',
+      references: ['<m0@example.org>'],
+      date: new Date('2026-01-02T12:00:00Z'),
+      ...(options.envelope ?? {}),
+    };
+    imap.fetchOne.mockResolvedValue({
+      uid: 7,
+      envelope,
+      source: options.source ?? originalSource(),
+      flags: [],
+      internalDate: new Date('2026-01-02T12:00:00Z'),
+    });
+    return { service, imap, mailer, smtpFactory };
+  }
+
+  function appendedMime(imap: ReturnType<typeof makeService>['imap']): string {
+    const mime = imap.append.mock.calls[0]?.[1];
+    expect(Buffer.isBuffer(mime)).toBe(true);
+    return Buffer.from(mime as Buffer).toString('utf8');
+  }
+
+  /** Unfolded References header value of the appended draft ('' when absent). */
+  function referencesHeaderValue(imap: ReturnType<typeof makeService>['imap']): string {
+    const unfolded = appendedMime(imap).replace(/\r?\n[ \t]+/g, ' ');
+    return unfolded.match(/^References:[ \t]*(.*)$/m)?.[1]?.trim() ?? '';
+  }
+
+  it('creates a threaded reply draft in Drafts with quoted original, never touching SMTP', async () => {
+    const { service, imap, mailer, smtpFactory } = setupReply({ allow: ['alice@example.org'] });
+    const result = await service.createReplyDraft('work', 'INBOX', 7, { text: 'Thanks!' });
+
+    expect(result).toMatchObject({
+      account: 'work',
+      folder: 'Drafts',
+      uid: 42,
+      inReplyTo: '<m1@example.org>',
+      references: ['<m0@example.org>', '<m1@example.org>'],
+    });
+    expect(result.preview.to).toEqual(['alice@example.org']);
+    expect(result.preview.subject).toBe('Re: Report');
+    expect(imap.fetchOne).toHaveBeenCalledTimes(1);
+    expect(imap.fetchOne).toHaveBeenCalledWith(
+      7,
+      expect.objectContaining({ envelope: true, source: true, flags: true, internalDate: true }),
+      { uid: true },
+    );
+    expect(imap.append).toHaveBeenCalledWith('Drafts', expect.any(Buffer), ['\\Draft', '\\Seen']);
+    const mime = appendedMime(imap);
+    expect(mime).toContain('To: alice@example.org');
+    expect(mime).toContain('Subject: Re: Report');
+    expect(mime).toContain('In-Reply-To: <m1@example.org>');
+    expect(mime).toContain('References: <m0@example.org> <m1@example.org>');
+    expect(mime).toContain('Thanks!');
+    expect(mime).toContain('----- Original message -----');
+    expect(mime).toContain('> Hello Alice');
+    expect(mime).toContain('> Second line');
+    expect(smtpFactory).not.toHaveBeenCalled();
+    expect(mailer.sendMail).not.toHaveBeenCalled();
+    expect(auditLines.join('\n')).toContain('"action":"draft"');
+    expect(auditLines.join('\n')).toContain('"decision":"allow"');
+  });
+
+  it('replies to all usable envelope From addresses', async () => {
+    const { service, imap } = setupReply(
+      { allow: ['alice@example.org', 'bob@example.org'] },
+      {
+        envelope: {
+          from: [
+            { name: 'Alice', address: 'alice@example.org' },
+            { name: 'Bob', address: 'bob@example.org' },
+            { name: 'NoAddress' },
+          ],
+        },
+      },
+    );
+    const result = await service.createReplyDraft('work', 'INBOX', 7, { text: 'Hi both' });
+    expect(result.preview.to).toEqual(['alice@example.org', 'bob@example.org']);
+    expect(appendedMime(imap)).toContain('alice@example.org');
+    expect(appendedMime(imap)).toContain('bob@example.org');
+  });
+
+  it('keeps an existing Re: subject unchanged and honours a subject override', async () => {
+    const already = setupReply(
+      { allow: ['alice@example.org'] },
+      { envelope: { subject: 'Re: Report' } },
+    );
+    const kept = await already.service.createReplyDraft('work', 'INBOX', 7, { text: 'Again' });
+    expect(kept.preview.subject).toBe('Re: Report');
+    expect(appendedMime(already.imap)).not.toContain('Re: Re:');
+
+    const overridden = setupReply({ allow: ['alice@example.org'] });
+    const result = await overridden.service.createReplyDraft('work', 'INBOX', 7, {
+      text: 'Custom',
+      subject: 'Custom subject',
+    });
+    expect(result.preview.subject).toBe('Custom subject');
+    expect(appendedMime(overridden.imap)).toContain('Subject: Custom subject');
+  });
+
+  it('omits Cc by default and preserves it minus own address and sender when includeCc is set', async () => {
+    const without = setupReply({ allow: ['alice@example.org'] });
+    const plain = await without.service.createReplyDraft('work', 'INBOX', 7, { text: 'No cc' });
+    expect(plain.preview.cc).toEqual([]);
+    expect(appendedMime(without.imap)).not.toContain('\nCc:');
+
+    const withCc = setupReply({ allow: ['alice@example.org', 'carol@example.org'] });
+    const copied = await withCc.service.createReplyDraft('work', 'INBOX', 7, { text: 'With cc', includeCc: true });
+    expect(copied.preview.cc).toEqual(['carol@example.org']);
+    const mime = appendedMime(withCc.imap);
+    expect(mime).toContain('Cc: carol@example.org');
+    // Own address is excluded from Cc (it still appears as the draft's From header).
+    expect(mime).not.toContain('Cc: identity@example.com');
+  });
+
+  it('skips the quote block with quote:false or when the original has no text', async () => {
+    const noQuote = setupReply({ allow: ['alice@example.org'] });
+    await noQuote.service.createReplyDraft('work', 'INBOX', 7, { text: 'Bare reply', quote: false });
+    expect(appendedMime(noQuote.imap)).not.toContain('Original message');
+    expect(appendedMime(noQuote.imap)).not.toContain('> Hello Alice');
+
+    const noText = setupReply(
+      { allow: ['alice@example.org'] },
+      { source: Buffer.from('From: alice@example.org\r\nSubject: Report\r\nMessage-ID: <m1@example.org>\r\n\r\n') },
+    );
+    const result = await noText.service.createReplyDraft('work', 'INBOX', 7, { text: 'Still a draft' });
+    expect(result.folder).toBe('Drafts');
+    expect(noText.imap.append).toHaveBeenCalledTimes(1);
+    expect(appendedMime(noText.imap)).not.toContain('Original message');
+  });
+
+  it('creates the draft without threading headers when the original has no Message-ID', async () => {
+    const { service, imap } = setupReply(
+      { allow: ['alice@example.org'] },
+      {
+        envelope: { messageId: undefined, references: undefined },
+        source: Buffer.from('From: alice@example.org\r\nSubject: Report\r\n\r\nBody text\r\n'),
+      },
+    );
+    const result = await service.createReplyDraft('work', 'INBOX', 7, { text: 'Plain reply' });
+    expect(result.folder).toBe('Drafts');
+    expect(result.inReplyTo).toBeUndefined();
+    expect(result.references).toBeUndefined();
+    const mime = appendedMime(imap);
+    expect(mime).not.toContain('In-Reply-To:');
+    expect(mime).not.toContain('\nReferences:');
+  });
+
+  it('denies an external sender under the recipient policy without appending', async () => {
+    const { service, imap, mailer, smtpFactory } = setupReply({ allow: [] });
+    await expect(service.createReplyDraft('work', 'INBOX', 7, { text: 'Nope' })).rejects.toThrow(
+      /Reply draft denied by recipient policy/,
+    );
+    expect(imap.append).not.toHaveBeenCalled();
+    expect(mailer.sendMail).not.toHaveBeenCalled();
+    expect(smtpFactory).not.toHaveBeenCalled();
+    expect(auditLines.join('\n')).toContain('"decision":"deny"');
+  });
+
+  it('allows a wildcard-domain sender and a self-reply via allowSelf', async () => {
+    const wildcard = setupReply(
+      { allow: [{ domain: '*.example.org' }] },
+      { envelope: { from: [{ name: 'Alice', address: 'alice@mail.example.org' }] } },
+    );
+    const viaWildcard = await wildcard.service.createReplyDraft('work', 'INBOX', 7, { text: 'Internal' });
+    expect(viaWildcard.preview.to).toEqual(['alice@mail.example.org']);
+    expect(viaWildcard.preview.decisions[0]).toMatchObject({ allowed: true, reason: 'allow:domain' });
+    expect(wildcard.imap.append).toHaveBeenCalledTimes(1);
+
+    const self = setupReply(
+      { allow: [], allowSelf: true },
+      { envelope: { from: [{ name: 'Me', address: 'identity@example.com' }] } },
+    );
+    const viaSelf = await self.service.createReplyDraft('work', 'INBOX', 7, { text: 'Note to self' });
+    expect(viaSelf.preview.to).toEqual(['identity@example.com']);
+    expect(viaSelf.preview.decisions[0]).toMatchObject({ allowed: true, reason: 'allow:self' });
+    expect(self.imap.append).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows an external sender when applyToDrafts is disabled', async () => {
+    const { service, imap } = setupReply({ allow: [], applyToDrafts: false });
+    const result = await service.createReplyDraft('work', 'INBOX', 7, { text: 'Policy off' });
+    expect(result.folder).toBe('Drafts');
+    expect(result.preview.decisions[0]).toMatchObject({ reason: 'recipient-policy-skipped' });
+    expect(imap.append).toHaveBeenCalledTimes(1);
+  });
+
+  it('errors without appending when the message is missing or has no usable From', async () => {
+    const missing = setupReply({ allow: ['alice@example.org'] });
+    missing.imap.fetchOne.mockResolvedValue(false);
+    await expect(missing.service.createReplyDraft('work', 'INBOX', 7, { text: 'Gone' })).rejects.toThrow(
+      /was not found in mailbox "INBOX"/,
+    );
+    expect(missing.imap.append).not.toHaveBeenCalled();
+
+    const noFrom = setupReply({ allow: ['alice@example.org'] }, { envelope: { from: [] } });
+    await expect(noFrom.service.createReplyDraft('work', 'INBOX', 7, { text: 'No sender' })).rejects.toThrow(
+      /no usable From address/,
+    );
+    expect(noFrom.imap.append).not.toHaveBeenCalled();
+  });
+
+  it('rejects unknown accounts, invalid mailboxes and invalid UIDs as elsewhere', async () => {
+    const { service, imap } = setupReply({ allow: ['alice@example.org'] });
+    await expect(service.createReplyDraft('nope', 'INBOX', 7, { text: 'X' })).rejects.toThrow(/Unknown account/);
+    await expect(service.createReplyDraft('work', '', 7, { text: 'X' })).rejects.toThrow(/Invalid mailbox/);
+    await expect(service.createReplyDraft('work', 'INBOX', 0, { text: 'X' })).rejects.toThrow(/Invalid UID/);
+    await expect(service.createReplyDraft('work', 'INBOX', 1.5, { text: 'X' })).rejects.toThrow(/Invalid UID/);
+    expect(imap.fetchOne).not.toHaveBeenCalled();
+    expect(imap.append).not.toHaveBeenCalled();
+  });
+
+  it('uses exactly "Re:" as the subject when the original subject is empty', async () => {
+    const { service, imap } = setupReply(
+      { allow: ['alice@example.org'] },
+      {
+        envelope: { subject: '' },
+        source: Buffer.from('From: alice@example.org\r\nMessage-ID: <m1@example.org>\r\n\r\nBody text\r\n'),
+      },
+    );
+    const result = await service.createReplyDraft('work', 'INBOX', 7, { text: 'Reply' });
+    expect(result.preview.subject).toBe('Re:');
+    const mime = appendedMime(imap);
+    expect(mime).toContain('Subject: Re:');
+    expect(mime).not.toContain('Subject: Re: ');
+  });
+
+  it('merges References from the parsed source when the envelope has none', async () => {
+    const { service, imap } = setupReply(
+      { allow: ['alice@example.org'] },
+      {
+        envelope: { messageId: undefined, references: undefined },
+        source: Buffer.from(
+          [
+            'From: alice@example.org',
+            'Subject: Report',
+            'Message-ID: <m2@x>',
+            'References: <m0@x> <m1@x>',
+            '',
+            'Body text',
+          ].join('\r\n') + '\r\n',
+        ),
+      },
+    );
+    const result = await service.createReplyDraft('work', 'INBOX', 7, { text: 'Reply' });
+    expect(result.inReplyTo).toBe('<m2@x>');
+    expect(result.references).toEqual(['<m0@x>', '<m1@x>', '<m2@x>']);
+    const mime = appendedMime(imap);
+    expect(mime).toContain('In-Reply-To: <m2@x>');
+    expect(mime).toContain('References: <m0@x> <m1@x> <m2@x>');
+  });
+
+  it('does not duplicate the Message-ID when References already ends with it', async () => {
+    const { service, imap } = setupReply(
+      { allow: ['alice@example.org'] },
+      {
+        envelope: { messageId: undefined, references: undefined },
+        source: Buffer.from(
+          [
+            'From: alice@example.org',
+            'Subject: Report',
+            'Message-ID: <m2@x>',
+            'References: <m0@x> <m2@x>',
+            '',
+            'Body text',
+          ].join('\r\n') + '\r\n',
+        ),
+      },
+    );
+    const result = await service.createReplyDraft('work', 'INBOX', 7, { text: 'Reply' });
+    expect(result.references).toEqual(['<m0@x>', '<m2@x>']);
+    const header = referencesHeaderValue(imap);
+    expect(header).toBe('<m0@x> <m2@x>');
+    expect(header.split('<m2@x>')).toHaveLength(2);
+  });
+
+  it('drops invalid/oversized References tokens and caps the list at 100 with the Message-ID last', async () => {
+    const many = Array.from({ length: 150 }, (_, i) => `<m${i}@x>`).join(' ');
+    const oversized = `<${'a'.repeat(1000)}@x>`;
+    const source = Buffer.from(
+      [
+        'From: alice@example.org',
+        'Subject: Report',
+        'Message-ID: <final@x>',
+        `References: <bad"token@x> <bad\u0001ctl@x> <bäd@x> <bad:colon@x> <bad\\back@x> ${oversized} ${many}`,
+        '',
+        'Body text',
+      ].join('\r\n') + '\r\n',
+    );
+    const { service, imap } = setupReply(
+      { allow: ['alice@example.org'] },
+      {
+        // Envelope references carry the CRLF/quote-bearing token (a literal
+        // CRLF cannot live inside a source header token); the rest of the
+        // invalid/oversized/>100 tokens come from the source References header.
+        envelope: { messageId: undefined, references: ['<bad\r\n"inject@x>'] },
+        source,
+      },
+    );
+    const result = await service.createReplyDraft('work', 'INBOX', 7, { text: 'Reply' });
+    expect(result.inReplyTo).toBe('<final@x>');
+    expect(result.references).toHaveLength(100);
+    expect(result.references?.[0]).toBe('<m51@x>');
+    expect(result.references?.[99]).toBe('<final@x>');
+
+    const header = referencesHeaderValue(imap);
+    const tokens = header.match(/<[^>\s]*>/g) ?? [];
+    expect(tokens).toHaveLength(100);
+    expect(tokens[0]).toBe('<m51@x>');
+    expect(tokens.at(-1)).toBe('<final@x>');
+    expect(header).not.toContain('"');
+    expect(header).not.toContain('\u0001');
+    expect(header).not.toContain('ä');
+    expect(header).not.toContain('bad');
+    expect(header).not.toContain('inject');
+    expect(header).not.toContain('a'.repeat(100));
+    expect(appendedMime(imap)).not.toContain('\u0001');
+    expect(imap.append).toHaveBeenCalledTimes(1);
+  });
+
+  it('creates the draft without threading headers when the original Message-ID is oversized', async () => {
+    const oversized = `<${'a'.repeat(5000)}@x>`;
+    const { service, imap } = setupReply(
+      { allow: ['alice@example.org'] },
+      {
+        // Giant-ID seam: the fake envelope messageId field (the source has no
+        // Message-ID/reference headers to fall back to, so all sources drop it).
+        envelope: { messageId: oversized, references: undefined },
+        source: Buffer.from('From: alice@example.org\r\nSubject: Report\r\n\r\nBody text\r\n'),
+      },
+    );
+    const result = await service.createReplyDraft('work', 'INBOX', 7, { text: 'Reply' });
+    expect(result.folder).toBe('Drafts');
+    expect(result.inReplyTo).toBeUndefined();
+    expect(result.references).toBeUndefined();
+    const mime = appendedMime(imap);
+    expect(mime).not.toMatch(/^In-Reply-To:/m);
+    expect(mime).not.toMatch(/^References:/m);
+    expect(imap.append).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not expand a leading-@ envelope From as a recipient list', async () => {
+    const { service, imap } = setupReply(
+      { allow: ['alice@example.org'], recipientLists: { team: ['alice@example.org'] } },
+      { envelope: { from: [{ address: '@team' }] } },
+    );
+    await expect(service.createReplyDraft('work', 'INBOX', 7, { text: 'Nope' })).rejects.toThrow(
+      /no usable From address/,
+    );
+    expect(imap.append).not.toHaveBeenCalled();
+  });
+
+  it('drops a leading-@ envelope Cc instead of expanding it, preserving valid Cc entries', async () => {
+    const { service, imap } = setupReply(
+      {
+        allow: ['alice@example.org', 'carol@example.org', 'bob@example.org'],
+        recipientLists: { team: ['bob@example.org'] },
+      },
+      { envelope: { cc: [{ address: '@team' }, { address: 'carol@example.org' }] } },
+    );
+    const result = await service.createReplyDraft('work', 'INBOX', 7, { text: 'With cc', includeCc: true });
+    expect(result.preview.cc).toEqual(['carol@example.org']);
+    const mime = appendedMime(imap);
+    expect(mime).toContain('Cc: carol@example.org');
+    expect(mime).not.toContain('bob@example.org');
   });
 });
 

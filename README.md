@@ -91,7 +91,7 @@ Die wichtigsten Felder im Überblick; vollständige Beispiele stehen in [`config
 | `accounts.<name>.*.auth.refreshTokenEnv` | Name der ENV-Variable mit dem Refresh-Token (mit `tokenUrl`, `clientId`, `clientSecretEnv`, `scope`) |
 | `accounts.<name>.draftsFolder` / `.sentFolder` | Ordnernamen für Entwürfe und Gesendetes |
 | `accounts.<name>.allowDelete` | `delete_message` nur mit `true` (zusätzlich `UIDPLUS` nötig) |
-| `security.send.allow` / `.deny` | **Empfänger-Whitelist für den Versand** (`allow`) bzw. Sperrliste (`deny`); `deny` gewinnt immer, ohne passende `allow`-Regel wird nichts gesendet. Muster: exakte Adresse, `{domain}` (exakt) oder `{domain: "*.sub"}` (nur Subdomains), `{regex}` (empfohlen verankert: `^...$`, siehe unten), `@listenname` aus `recipientLists` |
+| `security.send.allow` / `.deny` | **Empfänger-Whitelist für den Versand** (`allow`) bzw. Sperrliste (`deny`); `deny` gewinnt immer, ohne passende `allow`-Regel (oder `allowSelf` für die eigene Adresse) wird nichts gesendet. Muster: exakte Adresse, `{domain}` (exakt) oder `{domain: "*.sub"}` (nur Subdomains), `{regex}` (empfohlen verankert: `^...$`, siehe unten). **Nicht** in `allow`/`deny`: `@listenname` aus `recipientLists` – Listen werden nur empfängerseitig in `to`/`cc`/`bcc` als `@team` referenziert; eine Regel `@team` in `allow`/`deny` ist ungültig und trifft nie (String-Regeln sind literale Adressen) |
 | `security.send.recipientLists` | Benannte Empfängergruppen: in `to`/`cc`/`bcc` als `@name` verwenden; die aufgelösten Adressen werden dann gegen Allow/Deny geprüft |
 | `security.send.applyToDrafts` | Empfängerpolicy auch auf `create_draft` anwenden (Default: `true`) |
 | `security.send.allowSelf` | Zusätzlich die eigene Konto-Adresse (`smtp.auth.user` des sendenden Kontos) erlauben – Shortcut obendrauf, ersetzt die Whitelist nicht; `deny` gewinnt auch hier (Default: `false`) |
@@ -106,8 +106,9 @@ Der Versand ist über die Whitelist in der Server-Konfiguration (`security.send.
 - exakte Adressen einzelner Personen oder Automatisierungsadressen, z. B. `"alerts@example.com"` (case-insensitive);
 - `{ "domain": "corp.example" }` – genau diese Domain, **keine** Subdomains;
 - `{ "domain": "*.corp.example" }` – nur strikte Subdomains auf Dot-Grenze (`alerts.corp.example`, `a.b.corp.example`), **nicht** die Apex-Domain `corp.example` selbst (dafür die exakte Domain-Regel zusätzlich aufnehmen) und keine Lookalikes (`evilexample.org`, `corp.example.evil.com`);
-- `{ "regex": "^...$" }` – Regex-Regeln werden **unverankert** per `RegExp.test` geprüft (Teilstring genügt!), Muster daher immer mit `^` und `$` verankern;
-- `"@name"` aus `security.send.recipientLists` – die aufgelösten Mitglieder werden wie direkte Adressen geprüft.
+- `{ "regex": "^...$" }` – Regex-Regeln werden **unverankert** per `RegExp.test` geprüft (Teilstring genügt!), Muster daher immer mit `^` und `$` verankern.
+
+`@name`-Empfängerlisten (`security.send.recipientLists`) stehen **nicht** in `allow`/`deny`: Sie werden ausschließlich empfängerseitig in `to`/`cc`/`bcc` als Eintrag wie `"@team"` referenziert, und die aufgelösten Mitglieder werden dann wie direkte Adressen gegen Allow/Deny geprüft. Eine String-Regel `"@team"` in `allow`/`deny` ist keine Liste, sondern eine (ungültige) literale Adresse – sie trifft nie und führt fail-closed zur Ablehnung.
 
 `deny`-Regeln gewinnen immer, auch gegen `allow` und gegen `allowSelf`. `allowSelf` ist nur ein bequemer Zusatz obendrauf: Er erlaubt die `smtp.auth.user`-Adresse des jeweils sendenden Kontos, ohne sie pro Konto in die Whitelist kopieren zu müssen.
 
@@ -277,12 +278,19 @@ npx @modelcontextprotocol/inspector --cli npx @all-the.rest/email-mcp --method t
 | `search_messages` | Metadaten (UID, Betreff, From, To, Datum, Flags) suchen – **ohne** Body |
 | `read_message` | Eine Nachricht per UID lesen (Text, HTML, Header, Attachment-Metadaten, **kein** Attachment-Inhalt) |
 | `create_draft` | MIME-Entwurf im Drafts-Ordner anlegen, ohne zu senden (Policy standardmäßig aktiv) |
+| `create_reply_draft` | Antwort-Entwurf auf eine vorhandene Nachricht (per `mailbox` + `uid`) mit `In-Reply-To`/`References`-Threading im Drafts-Ordner anlegen – **sendet nie**; Empfänger ist der/die Original-Absender (`To`), Betreff wird zu `Re: …`, Originaltext wird standardmäßig zitiert (`quote`), `includeCc` kopiert optional den Original-`Cc` minus eigener Adresse und Absender hinzu; Empfängerpolicy gilt wie bei `create_draft` (`applyToDrafts`) |
 | `send_message` | Nachricht senden – Deny-by-default, `dryRun: true` liefert nur Policy-Ergebnis und Preview |
 | `mark_message` | Flags setzen/entfernen (`\Seen`, `\Flagged`, `\Answered`) |
 | `move_message` | Nachricht per UID in einen anderen Ordner verschieben |
 | `delete_message` | Nachricht endgültig löschen – nur mit `allowDelete: true` und IMAP-Fähigkeit `UIDPLUS` |
 
 Alle Tools außer `list_accounts` benötigen `account`. Fehler werden als MCP-Ergebnis mit `isError: true` und sanitisierter Nachricht zurückgegeben (keine Stacks, keine Secret-Werte).
+
+### Antwort-Entwürfe (`create_reply_draft`)
+
+`create_reply_draft` legt einen Antwort-Entwurf im Drafts-Ordner des Kontos an – er **sendet nie** (kein SMTP; Versenden bleibt `send_message`). Empfänger (`To`) sind sämtliche nutzbaren Absenderadressen (`From`) der Originalnachricht. Der Betreff wird `Re: <Originalbetreff>` (ohne Doppel-`Re:`, wenn er schon mit `Re:` beginnt; per `subject` überschreibbar). Mit `In-Reply-To`/`References` werden die Threading-Header der Originalnachricht übernommen (`References` = ursprüngliche Kette plus Message-ID des Originals, in `<…>`-Form); ohne Message-ID des Originals entsteht der Entwurf einfach ohne diese Header. Standardmäßig (`quote: true`) wird der Originaltext als zitierter Block unter `----- Original message -----` angehängt (`quote: false` schaltet das ab; ohne Originaltext entfällt der Block still). `includeCc: true` kopiert die ursprünglichen `Cc`-Adressen hinzu – ausgenommen die eigene Konto-Adresse und die Absender selbst. Das Lesen des Originals setzt dessen `\Seen`-Flag nicht (PEEK-Fetch).
+
+Es gilt dieselbe Empfängerpolicy wie bei `create_draft`: Solange `security.send.applyToDrafts` nicht explizit `false` ist, brauchen externe Absender eine passende `security.send.allow`-Regel (exakt, Domain, `*.`-Wildcard oder Regex); Antworten an die eigene Adresse sind mit `allowSelf: true` auch ohne Allowlist zulässig.
 
 ## MCP Events (Push, Beta)
 
@@ -378,7 +386,7 @@ Der Assistent darf `send_message` **ohne** `dryRun` erst nach deiner ausdrückli
 
 ## Sicherheitsmodell
 
-- **Deny-by-default:** Ohne passende Regel in der Empfänger-Whitelist `security.send.allow` wird nichts gesendet; `deny` gewinnt immer gegenüber `allow` und `allowSelf`.
+- **Deny-by-default:** Ohne passende Regel in der Empfänger-Whitelist `security.send.allow` (oder `allowSelf` für die eigene Adresse) wird nichts gesendet; `deny` gewinnt immer gegenüber `allow` und `allowSelf`.
 - Exakte Adressen (case-insensitive), Domains (exakt, nicht rekursiv; per `"*.subdomain"` dagegen nur strikte Subdomains, Apex ausgenommen) und Regexe (mit `i`-Flag, max. 256 Zeichen, max. 100 Regex-Regeln) sind erlaubt. Regexe werden unverankert geprüft und sollten daher mit `^...$` verankert sein. Unbekannte `@listen` werden abgelehnt. `security.send.allowSelf` erlaubt zusätzlich die eigene Konto-Adresse pro Konto (`smtp.auth.user`), ersetzt die Whitelist aber nicht.
 - Der Absender (`from`) stammt immer aus dem konfigurierten Konto und kann nicht über Tool-Argumente überschrieben werden.
 - CRLF/Header-Injection in Adressen, Betreff und Attachment-Metadaten werden abgelehnt; Nachrichtentexte dürfen Zeilenumbrüche enthalten.

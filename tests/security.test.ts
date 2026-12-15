@@ -65,6 +65,19 @@ describe('evaluateRecipients', () => {
     expect(evaluateRecipients(['team-one@other.com'], rules).allowed).toBe(false);
   });
 
+  it('pins unanchored regex semantics: a bare pattern matches as a substring, an anchored one only exactly', () => {
+    const unanchored = policy({ allow: [{ regex: 'example' }] });
+    expect(evaluateRecipients(['alice@example.com'], unanchored).decisions[0]).toMatchObject({
+      allowed: true,
+      reason: 'allow:regex',
+    });
+
+    const anchored = policy({ allow: [{ regex: '^alice@example\\.com$' }] });
+    expect(evaluateRecipients(['alice@example.com'], anchored).allowed).toBe(true);
+    expect(evaluateRecipients(['xalice@example.com'], anchored).allowed).toBe(false);
+    expect(evaluateRecipients(['alice@example.com.evil.com'], anchored).allowed).toBe(false);
+  });
+
   it('lets deny rules win over allow rules', () => {
     const rules = policy({ allow: [{ domain: 'example.com' }], deny: ['blocked@example.com'] });
     expect(evaluateRecipients(['blocked@example.com'], rules).decisions[0]).toMatchObject({
@@ -254,6 +267,21 @@ describe('resolveRecipients', () => {
     const result = validateMessage({ to: ['@team'], subject: 'Hello' }, rules);
     expect(result.allowed).toBe(true);
     expect(result.to).toEqual(['alice@example.com', 'bob@example.com']);
+  });
+
+  it('allows the own list member via allowSelf and denies other members (mixed decisions)', () => {
+    const rules = policy({
+      allow: [],
+      allowSelf: true,
+      recipientLists: { team: ['user@example.com', 'other@example.com'] },
+    });
+    const result = validateMessage({ to: ['@team'], subject: 'Hello' }, rules, { ownAddress: 'user@example.com' });
+    expect(result.allowed).toBe(false);
+    expect(result.to).toEqual(['user@example.com', 'other@example.com']);
+    expect(result.decisions).toEqual([
+      { address: 'user@example.com', allowed: true, reason: 'allow:self' },
+      { address: 'other@example.com', allowed: false, reason: 'deny-by-default: no allow rules configured' },
+    ]);
   });
 });
 

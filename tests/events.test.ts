@@ -346,6 +346,7 @@ describe('modern protocol negotiation (raw JSON-RPC, SDK 2.4 client shapes)', ()
     expect(toolNames).toContain('list_accounts');
     expect(toolNames).toContain('search_messages');
     expect(toolNames).toContain('send_message');
+    expect(toolNames).toContain('create_reply_draft');
 
     const call = await harness.peer.request(3, 'tools/call', {
       ...ENVELOPE,

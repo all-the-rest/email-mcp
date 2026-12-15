@@ -235,6 +235,24 @@ export interface CreateDraftResult {
   preview: SendPreview;
 }
 
+export interface ReplyDraftInput {
+  text: string;
+  html?: string;
+  subject?: string;
+  includeCc?: boolean;
+  quote?: boolean;
+}
+
+export interface ReplyDraftResult {
+  account: string;
+  folder: string;
+  uid: number | null;
+  preview: SendPreview;
+  /** Threading headers echoed when the original message carried a Message-ID (additive). */
+  inReplyTo?: string;
+  references?: string[];
+}
+
 export interface MarkFlagsResult {
   uid: number;
   flags: { added: string[]; removed: string[] };
@@ -278,6 +296,103 @@ function isoDateString(raw: Date | string | null | undefined): string | null {
   if (!raw) return null;
   const parsed = raw instanceof Date ? raw : new Date(raw);
   return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+}
+
+/** Wrap a bare message-id token in `<...>`; leave an already bracketed token unchanged. */
+function bracketMessageId(token: string): string {
+  const value = token.trim();
+  return value.startsWith('<') && value.endsWith('>') ? value : `<${value}>`;
+}
+
+/**
+ * Strict validation for a bracket-normalized message-id token used only in
+ * threading headers (In-Reply-To/References). RFC 5322 msg-id (id-left/
+ * id-right) permits more specials, but a strict drop is acceptable here:
+ * the worst case is losing threading on exotic IDs while the draft is
+ * still created. Fail-soft by design — invalid tokens are dropped, never
+ * thrown, and never block draft creation. Whitespace-splitting happens
+ * before this check, so CRLF can never survive into a token; this pattern
+ * additionally requires printable ASCII only, excluding whitespace, `"`
+ * (0x22), `:` (0x3A), `<`, `>` and `\` (0x5C) from the interior — a hostile
+ * header could otherwise smuggle those into a nodemailer header value.
+ */
+const MESSAGE_ID_TOKEN_PATTERN = /^<[\x21\x23-\x39\x3B\x3D\x3F-\x5B\x5D-\x7E]+>$/;
+/** Maximum total length of one bracketed message-id token (brackets included). */
+const MAX_MESSAGE_ID_TOKEN_LENGTH = 998;
+/** Maximum number of tokens kept in a References list (most recent ones). */
+const MAX_REFERENCES_TOKENS = 100;
+
+/** Bracket-normalize and validate one token, or return undefined when it must be dropped. */
+function validMessageIdToken(token: string): string | undefined {
+  const normalized = bracketMessageId(token);
+  if (normalized.length > MAX_MESSAGE_ID_TOKEN_LENGTH || !MESSAGE_ID_TOKEN_PATTERN.test(normalized)) {
+    return undefined;
+  }
+  return normalized;
+}
+
+/**
+ * One message-id from a raw header/envelope value: the first whitespace-separated
+ * token, bracket-normalized and validated, or undefined when blank/invalid
+ * (an invalid original Message-ID yields no In-Reply-To and is not appended
+ * to References).
+ */
+function normalizeMessageId(raw: string | null | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const token = raw.trim().split(/\s+/)[0];
+  return token ? validMessageIdToken(token) : undefined;
+}
+
+/**
+ * Message-id tokens from a References-shaped value (string, token list or array of
+ * either), bracket-normalized, validated, deduplicated preserving first-seen
+ * order, and capped to the most recent MAX_REFERENCES_TOKENS tokens (oldest
+ * tokens are dropped from the front).
+ */
+function messageIdTokens(raw: unknown): string[] {
+  const tokens: string[] = [];
+  const seen = new Set<string>();
+  const visit = (value: unknown): void => {
+    if (typeof value === 'string') {
+      for (const token of value.split(/\s+/)) {
+        if (!token) continue;
+        const normalized = validMessageIdToken(token);
+        if (normalized && !seen.has(normalized)) {
+          seen.add(normalized);
+          tokens.push(normalized);
+        }
+      }
+    } else if (Array.isArray(value)) {
+      for (const entry of value) visit(entry);
+    }
+  };
+  visit(raw);
+  return tokens.slice(-MAX_REFERENCES_TOKENS);
+}
+
+/**
+ * Trimmed `.address` values of envelope entries; entries without an address are
+ * ignored (no name fallback — a reply target must be an address). When
+ * `excludeListReferences` is set (reply-draft path only), entries whose trimmed
+ * value starts with `@` are dropped: a leading `@` in agent-supplied recipient
+ * input refers to a `recipientLists` entry (resolveRecipients), but envelope
+ * From/Cc addresses are sender-controlled message data, not agent input lists,
+ * so they must never be expanded into list members on the reply path. This does
+ * not change resolveRecipients' general recipient-side semantics.
+ */
+function envelopeAddresses(
+  addresses: Array<EnvelopeAddressLike> | undefined | null,
+  excludeListReferences = false,
+): string[] {
+  if (!addresses) return [];
+  const result: string[] = [];
+  for (const entry of addresses) {
+    const address = typeof entry?.address === 'string' ? entry.address.trim() : '';
+    if (!address) continue;
+    if (excludeListReferences && address.startsWith('@')) continue;
+    result.push(address);
+  }
+  return result;
 }
 
 /** Minimal structural shape of one fetched message needed for watcher/search metadata. */
@@ -1196,7 +1311,12 @@ export class MailService {
     }
   }
 
-  private mailOptions(validated: ValidatedMessage, from: string, messageId?: string) {
+  private mailOptions(
+    validated: ValidatedMessage,
+    from: string,
+    messageId?: string,
+    threading?: { inReplyTo?: string; references?: string[] },
+  ) {
     return {
       from,
       to: validated.to,
@@ -1215,6 +1335,8 @@ export class MailService {
           }
         : {}),
       ...(messageId ? { messageId } : {}),
+      ...(threading?.inReplyTo ? { inReplyTo: threading.inReplyTo } : {}),
+      ...(threading?.references && threading.references.length > 0 ? { references: threading.references } : {}),
       disableFileAccess: true,
       disableUrlAccess: true,
     };
@@ -1290,6 +1412,180 @@ export class MailService {
       folder: config.draftsFolder,
       uid: result?.uid ?? null,
       preview: this.preview(account, from, validated),
+    };
+  }
+
+  /**
+   * Create a reply DRAFT to an existing message: To = all usable envelope From
+   * addresses of the original (RFC reply semantics), In-Reply-To/References
+   * threading headers when the original carried a Message-ID, optional quoted
+   * original text. Never sends (no SMTP); appended to the drafts folder only,
+   * under the same recipient policy as createDraft (applyToDrafts + ownAddress).
+   *
+   * The original is fetched once with `{ envelope, source, flags, internalDate }`
+   * under a mailbox lock. In the installed imapflow (2.12.2) the `source` fetch
+   * item is issued as BODY.PEEK (dist/cjs/commands/fetch.js in imapflow 2.12.2; the esm build mirrors it, `setBodyPeek(null, …)`),
+   * so fetching the original does not set `\Seen` on it — the same fetchOne-based
+   * mechanism `readMessage`'s `download()` is built on. No flags are set here.
+   */
+  async createReplyDraft(account: string, mailbox: string, uid: number, input: ReplyDraftInput): Promise<ReplyDraftResult> {
+    const config = this.account(account);
+    assertMailbox(mailbox);
+    if (!Number.isSafeInteger(uid) || uid <= 0) {
+      throw new MailError('Invalid UID');
+    }
+    const client = await this.imap(account);
+
+    type OriginalEnvelope = {
+      subject?: string | null;
+      from?: EnvelopeAddressLike[] | null;
+      cc?: EnvelopeAddressLike[] | null;
+      date?: Date | string | null;
+      messageId?: string | null;
+      references?: unknown;
+    };
+    let envelope: OriginalEnvelope | undefined;
+    let internalDate: Date | string | null | undefined;
+    let parsedMail: Awaited<ReturnType<typeof simpleParser>> | undefined;
+    const lock = await client.getMailboxLock(mailbox);
+    try {
+      const original = await client.fetchOne(
+        uid,
+        { envelope: true, source: true, flags: true, internalDate: true },
+        { uid: true },
+      );
+      if (!original) {
+        throw new MailError(`Message ${uid} was not found in mailbox "${mailbox}"`);
+      }
+      // imapflow 2.12.2's MessageEnvelopeObject has no `references` field (the
+      // envelope parser only fills date/subject/messageId/inReplyTo/addresses);
+      // read it defensively anyway and merge with the parsed References header.
+      envelope = (original.envelope ?? undefined) as unknown as OriginalEnvelope | undefined;
+      internalDate = original.internalDate;
+      parsedMail = original.source ? await simpleParser(original.source) : undefined;
+    } finally {
+      lock.release();
+    }
+
+    const headerLineValue = (key: string): string | undefined => {
+      const line = parsedMail?.headerLines?.find((header) => header.key === key)?.line;
+      if (!line) return undefined;
+      const separator = line.indexOf(':');
+      return separator >= 0 ? line.slice(separator + 1).trim() : undefined;
+    };
+
+    // Reply path only: drop leading-'@' envelope addresses instead of letting
+    // validateMessage/resolveRecipients expand them as recipientLists (see
+    // envelopeAddresses). If every From is dropped, the no-usable-From error
+    // below fires and nothing is appended.
+    const senderAddresses = envelopeAddresses(envelope?.from, true);
+    if (senderAddresses.length === 0) {
+      throw new MailError(`Original message ${uid} in mailbox "${mailbox}" has no usable From address to reply to`);
+    }
+
+    const parsedSubject = typeof parsedMail?.subject === 'string' ? parsedMail.subject : undefined;
+    const originalSubject = envelope?.subject || parsedSubject || '';
+    // Empty original subject becomes exactly "Re:" (no trailing space).
+    const subject =
+      input.subject ??
+      (/^re\s*:/i.test(originalSubject) ? originalSubject : originalSubject ? `Re: ${originalSubject}` : 'Re:');
+
+    const ownNormalized = config.smtp.auth.user.trim().toLowerCase();
+    const senderNormalized = new Set(senderAddresses.map((address) => address.toLowerCase()));
+    let cc: string[] = [];
+    if (input.includeCc === true) {
+      const seenCc = new Set<string>();
+      cc = envelopeAddresses(envelope?.cc, true).filter((address) => {
+        const normalized = address.toLowerCase();
+        if (normalized === ownNormalized || senderNormalized.has(normalized) || seenCc.has(normalized)) {
+          return false;
+        }
+        seenCc.add(normalized);
+        return true;
+      });
+    }
+
+    const messageId =
+      normalizeMessageId(envelope?.messageId) ??
+      normalizeMessageId(parsedMail?.messageId) ??
+      normalizeMessageId(headerLineValue('message-id'));
+    let threading: { inReplyTo: string; references: string[] } | undefined;
+    if (messageId) {
+      const references = messageIdTokens([envelope?.references, parsedMail?.references, headerLineValue('references')]).filter(
+        (token) => token !== messageId,
+      );
+      references.push(messageId);
+      // Final cap (messageIdTokens already caps its own list): keep the most
+      // recent MAX_REFERENCES_TOKENS, dropping from the front; the original
+      // Message-ID stays last because it was just pushed.
+      threading = { inReplyTo: messageId, references: references.slice(-MAX_REFERENCES_TOKENS) };
+    }
+
+    let composedText = input.text;
+    const originalText = typeof parsedMail?.text === 'string' ? parsedMail.text : undefined;
+    if (input.quote !== false && originalText && originalText.trim().length > 0) {
+      const dateIso = isoDateString(envelope?.date ?? internalDate ?? parsedMail?.date);
+      const quoted = originalText
+        .replace(/(?:\r?\n)+$/, '')
+        .split(/\r?\n/)
+        .map((line) => (line ? `> ${line}` : '>'))
+        .join('\n');
+      const quoteHeader = [
+        `From: ${senderAddresses.join(', ')}`,
+        `Subject: ${originalSubject}`,
+        ...(dateIso ? [`Date: ${dateIso}`] : []),
+      ].join('\n');
+      composedText = `${input.text}\n\n----- Original message -----\n${quoteHeader}\n\n${quoted}`;
+    }
+
+    const validated = validateMessage(
+      {
+        to: senderAddresses,
+        ...(cc.length > 0 ? { cc } : {}),
+        subject,
+        text: composedText,
+        ...(input.html !== undefined ? { html: input.html } : {}),
+      },
+      this.config.security.send,
+      {
+        enforceRecipients: this.config.security.send.applyToDrafts,
+        ownAddress: config.smtp.auth.user,
+      },
+    );
+    if (!validated.allowed) {
+      this.audit({
+        action: 'draft',
+        account,
+        recipients: this.allRecipients(validated),
+        decision: 'deny',
+        reason: validated.reasons.join('; '),
+      });
+      throw new MailError(`Reply draft denied by recipient policy: ${validated.reasons.join('; ')}`);
+    }
+
+    const from = config.smtp.auth.user;
+    const mime = await this.buildMime(this.mailOptions(validated, from, undefined, threading));
+    let result;
+    try {
+      result = await client.append(config.draftsFolder, mime, ['\\Draft', '\\Seen']);
+    } catch (error) {
+      this.fail(`Appending draft to account "${account}" failed`, error);
+    }
+    if (result === false) {
+      throw new MailError(`Appending draft to folder "${config.draftsFolder}" was rejected by the server`);
+    }
+    this.audit({
+      action: 'draft',
+      account,
+      recipients: this.allRecipients(validated),
+      decision: 'allow',
+    });
+    return {
+      account,
+      folder: config.draftsFolder,
+      uid: result?.uid ?? null,
+      preview: this.preview(account, from, validated),
+      ...(threading ? { inReplyTo: threading.inReplyTo, references: threading.references } : {}),
     };
   }
 
