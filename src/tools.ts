@@ -1,7 +1,41 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import type { MailService } from './mail.js';
+import type {
+  CreateDraftResult,
+  DeleteResult,
+  ListFoldersResult,
+  MarkFlagsResult,
+  MessageMeta,
+  MoveResult,
+  ReadMessageResult,
+  SearchOptions,
+  SendResult,
+} from './mail.js';
+import type { MessageInput } from './security.js';
+
+/**
+ * Structural surface registerTools actually uses. MailService satisfies it
+ * (checked at the production call site in index.ts/createServer); tests may
+ * supply a fake implementing only the subset they exercise, cast via unknown.
+ */
+export interface ToolMailService {
+  accounts(): string[];
+  sanitize(error: unknown): string;
+  listFolders(account: string): Promise<ListFoldersResult>;
+  searchMessages(account: string, options?: SearchOptions): Promise<MessageMeta[]>;
+  readMessage(account: string, mailbox: string, uid: number): Promise<ReadMessageResult>;
+  createDraft(account: string, message: MessageInput): Promise<CreateDraftResult>;
+  sendMessage(account: string, message: MessageInput, dryRun?: boolean): Promise<SendResult>;
+  setFlags(
+    account: string,
+    mailbox: string,
+    uid: number,
+    flags: { add?: string[]; remove?: string[] },
+  ): Promise<MarkFlagsResult>;
+  moveMessage(account: string, mailbox: string, uid: number, destination: string): Promise<MoveResult>;
+  deleteMessage(account: string, mailbox: string, uid: number): Promise<DeleteResult>;
+}
 
 const account = z.string().min(1).describe('Name of the configured mail account');
 const mailbox = z.string().min(1).max(255).default('INBOX').describe('IMAP mailbox path');
@@ -32,11 +66,11 @@ function ok(data: unknown): CallToolResult {
   return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
 }
 
-function fail(error: unknown, service: MailService): CallToolResult {
+function fail(error: unknown, service: ToolMailService): CallToolResult {
   return { content: [{ type: 'text', text: service.sanitize(error) }], isError: true };
 }
 
-export function registerTools(server: McpServer, service: MailService): void {
+export function registerTools(server: McpServer, service: ToolMailService): void {
   server.registerTool(
     'list_accounts',
     {
@@ -46,7 +80,7 @@ export function registerTools(server: McpServer, service: MailService): void {
     },
     async () => {
       try {
-        const names = Object.keys(service.accounts());
+        const names = service.accounts();
         return ok({ accounts: names.map((name) => ({ name })) });
       } catch (error) {
         return fail(error, service);

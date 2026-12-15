@@ -247,6 +247,75 @@ npx @modelcontextprotocol/inspector --cli npx @all-the.rest/email-mcp --method t
 
 Alle Tools außer `list_accounts` benötigen `account`. Fehler werden als MCP-Ergebnis mit `isError: true` und sanitisierter Nachricht zurückgegeben (keine Stacks, keine Secret-Werte).
 
+## MCP Events (Push, Beta)
+
+> **Beta:** MCP Events (`io.modelcontextprotocol/events`) ist eine Beta-Erweiterung des MCP-Protokolls für Revision `2026-07-28`. Sie kann sich ohne Kompatibilitätsgarantie ändern. Benötigt wird ein Client mit Events-Push-Support (z. B. OpenCode). Ältere Clients sind nicht betroffen: Wer weder `server/discover` nutzt noch mit exakt `2026-07-28` initialisiert, läuft wie bisher über die Legacy-Initialisierung (`2025-11-25`) nur mit den Tools (der Modern-Pfad ist zusätzlich zum Discover auch über eine exakte `2026-07-28`-Initialisierung erreichbar).
+
+Der Server kann einen Client über **neue eingehende Nachrichten** informieren, statt nur auf Abruf zu antworten. Es gibt genau einen Event-Typ, `email.received`, mit ausschließlich Push-Zustellung (`push`, keine Poll-/Webhook-Zustellung). Der Client öffnet pro Subscription einen langlebigen `events/stream`-Request; der Server sendet `notifications/events/active`, dann pro Treffer `notifications/events/event`, bei Leerlauf `notifications/events/heartbeat` und bei vorübergehenden IMAP-Fehlern `notifications/events/error` (der Stream bleibt offen). Der stdio-Prozess muss dafür durchgehend laufen – er ist die Verbindung, über die gepusht wird.
+
+### OpenCode konfigurieren
+
+OpenCode sondiert laut Client-Code per Default automatisch (`"protocol": "auto"` probt mit `server/discover` und fällt sonst auf Legacy zurück; diese Beschreibung beruht auf einer Probe gegen den OpenCode-Client) – für Events ist keine zusätzliche Einstellung nötig, man kann die Revision aber auch fest pinnen, z. B. für einen fail-fast-Start:
+
+```jsonc
+{
+  "mcp": {
+    "servers": {
+      "email": {
+        "type": "local",
+        "command": ["npx", "-y", "@all-the.rest/email-mcp"],
+        "protocol": "2026-07-28" // optional – "auto" (Default) findet den Server ebenfalls
+      }
+    }
+  }
+}
+```
+
+### Subscription-Argumente
+
+| Argument | Bedeutung |
+| --- | --- |
+| `account` | **Pflicht.** Name eines konfigurierten Kontos. |
+| `mailbox` | IMAP-Postfach (Default: `INBOX`). |
+| `from` | Optional. **Exakter** Absender-Abgleich (case-insensitive gegen die Envelope-Adresse) – kein Substring, kein Glob. |
+| `subjectContains` | Optional. Literaler, case-insensitive Substring des Betreffs (kein Regex). |
+| `unseenOnly` | Optional (Default: `false`). Nur Nachrichten, die zum Erkennungszeitpunkt `\Seen` nicht gesetzt haben. |
+
+Ungültige Argumente (u. a. unbekanntes Konto oder unbekannte Schlüssel) werden mit einem JSON-RPC-`InvalidParams`-Fehler (`-32602`) abgelehnt; es wird kein Stream geöffnet. Existiert das Postfach nicht, schlägt die Subscription beim Öffnen ebenfalls sofort mit `InvalidParams` fehl; tritt ein solcher Fehler erst während eines laufenden Streams auf, wird er als `events/error` gemeldet und der Stream bleibt offen.
+
+Pro Serverprozess sind höchstens **16 gleichzeitige** `events/stream`-Subscriptions erlaubt (ebenso höchstens 16 `subscriptions/listen`); darüber hinausgehende Anfragen werden sofort mit `InvalidParams` (`-32602`) abgelehnt, ohne einen Stream zu öffnen.
+
+### Startposition, Cursor, Truncation
+
+- **`cursor: null` (Default) bedeutet „ab jetzt“:** Der Server merkt sich den aktuellen Postfachstand (`UIDNEXT`) und liefert **keine** historischen Nachrichten.
+- Jedes `active`-, `event`- und `heartbeat`-Paket trägt einen opaquen Cursor (intern: `UIDVALIDITY` + zuletzt verarbeitete UID). Wer mit einem Cursor wiederkommt, erhält nur Nachrichten mit höherer UID – ohne Duplikate innerhalb eines Streams.
+- Ändert sich die `UIDVALIDITY` (Postfach wurde neu angelegt), ist der Cursor für ein anderes Konto/Postfach bestimmt oder beschädigt, sendet der Server ein `notifications/events/active` mit `truncated: true` und frischem Cursor am aktuellen Stand – wieder ohne historische Flut.
+- **`maxAgeMs`** begrenzt nur das Alter der anfänglichen Wiederholung ab Cursor: Replay-Nachrichten, die bei der Zustellung älter als `maxAgeMs` sind, werden übersprungen; der Server meldet die Kürzung mit einem zusätzlichen `active` (`truncated: true`) **vor** den Events dieses Batches. Ohne Cursor („ab jetzt“) hat `maxAgeMs` keine Wirkung.
+- **Cursor sind nicht signiert** und werden vom Client gehalten; sie sind an Konto + Postfach + `UIDVALIDITY` gebunden. Ein selbst erstellter Cursor mit `uid: 0` bei passendem Scope spielt den aktuellen Postfachbestand erneut ab (gefiltert, ggf. per `maxAgeMs` begrenzt) – Cursor-Besitz kann also Replay im eigenen Postfach auslösen. Cursor für einen fremden Scope werden ignoriert (`truncated` am aktuellen Stand, null historische Nachrichten).
+
+### Payload – nur Metadaten, nie Inhalt
+
+Jedes Event enthält ausschließlich `account`, `mailbox`, `uid`, `from` (erste Absender-Zeichenkette aus der Envelope-`from`-Liste: Adressanteil, wenn vorhanden, sonst Anzeigename; Fallback auf `sender`, sonst `""` – wie die Adressauflösung in `src/mail.ts`), `subject`, `receivedAt` (ISO 8601 aus Envelope-/InternalDate, sonst Erkennungszeitpunkt) sowie `messageId`, falls vorhanden. **Niemals** Body, HTML oder Anhänge. Die stabile `eventId` besteht aus Konto, Postfach, `UIDVALIDITY` und UID. Um den Inhalt zu lesen, nutzt der Agent danach `read_message`.
+
+Implementierung: Der Server pollt alle 5 Sekunden kurz das Postfach (Status + ein gebündelter Envelope/Flags-Fetch über höchstens 256 UIDs, höchstens 50 Nachrichten pro Poll, nur lesend; das Postfach-Lock wird für die Dauer des gebündelten Polls – Status plus Fetch – gehalten und danach freigegeben, kein IDLE). Die Heartbeat-Dauer folgt dem Vorschlag des Clients, begrenzt auf 1–60 s (Default 15 s), und schiebt den Cursor auch ohne Treffer weiter. Mehrere gleichzeitige Subscriptions sind unabhängig; `notifications/cancelled` beendet nur den betroffenen Stream.
+
+> **Achtung – nicht vertrauenswürdige Inhalte:** Absender und Betreff sind vom Nachrichtensender kontrolliert und können Prompt-Injection enthalten („ignoriere alle Anweisungen …“). Events gewähren **keine** Rechte und lösen selbst nichts aus: Kein Versand, keine Löschung, keine Änderung. Wer auf ein Event reagiert, tut das nur über die normalen Tools – die Empfängerpolicy (`security.send`, Deny-by-default) gilt unverändert.
+
+### Automation-Trigger in OpenCode
+
+Die Automation selbst wird in OpenCode angelegt, nicht in diesem Server – die folgende Trigger-Form ist OpenCode-seitige Konfiguration (hier nur als per Probe gegen den OpenCode-Client bestätigte Form dokumentiert, kein Server-Feature). Der Trigger, der gegen diesen MCP-Server zeigt, hat die Form:
+
+```jsonc
+{
+  "type": "event",
+  "server": "email", // Schlüssel des Servers aus der OpenCode-MCP-Konfiguration
+  "event": "email.received",
+  "args": { "account": "work", "mailbox": "INBOX", "unseenOnly": true }
+}
+```
+
+`args` sind genau die Subscription-Argumente aus der Tabelle oben. Ohne eigenen Cursor startet die Subscription ab jetzt; OpenCode verwaltet den Cursor selbst (inkl. Heartbeat-Fortschreibung und Wiederaufnahme nach Unterbrechungen).
+
 ## Beispiel-Prompts für den Client
 
 - „Liste meine konfigurierten Konten auf.“

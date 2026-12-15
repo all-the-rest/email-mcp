@@ -1,12 +1,9 @@
 #!/usr/bin/env node
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { ConfigError, loadConfig } from './config.js';
 import { MailService } from './mail.js';
-import { registerTools } from './tools.js';
-
-const SERVER_NAME = 'email-mcp';
-const SERVER_VERSION = '0.1.0';
+import { ModernProtocolTransport } from './modern-protocol.js';
+import { createServer, SERVER_NAME, SERVER_VERSION } from './server.js';
 
 function toStderr(error: unknown): string {
   if (error instanceof ConfigError || error instanceof Error) {
@@ -26,8 +23,12 @@ async function main(): Promise<void> {
   }
 
   const service = new MailService({ config });
-  const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
-  registerTools(server, service);
+  // Aborted on shutdown to signal open MCP Events/listen streams to end.
+  // The handlers are NOT awaited here: closing the IMAP connections and
+  // the process.exit(0) in shutdown() bound the wait, so a stream may be
+  // cut off mid-notification during exit.
+  const shutdownController = new AbortController();
+  const { server } = createServer({ service, signal: shutdownController.signal });
 
   let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
@@ -37,6 +38,7 @@ async function main(): Promise<void> {
     shuttingDown = true;
     process.stderr.write(`${SERVER_NAME}: received ${signal}, shutting down\n`);
     try {
+      shutdownController.abort();
       await service.close();
       await server.close();
     } catch (error) {
@@ -52,7 +54,10 @@ async function main(): Promise<void> {
     void shutdown('SIGTERM');
   });
 
-  const transport = new StdioServerTransport();
+  const transport = new ModernProtocolTransport(new StdioServerTransport(), {
+    name: SERVER_NAME,
+    version: SERVER_VERSION,
+  });
   await server.connect(transport);
   if (config.debug) {
     process.stderr.write(`${SERVER_NAME}: started with ${config.accounts && Object.keys(config.accounts).length} account(s)\n`);

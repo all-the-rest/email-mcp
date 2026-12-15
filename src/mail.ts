@@ -22,13 +22,38 @@ export class MailError extends Error {
   }
 }
 
+/**
+ * Permanent "mailbox does not exist" failure from the watcher path.
+ * ImapFlow surfaces this as `code: 'NotFound'` from status() (verified by
+ * LIST probe, see imapflow commands/status.js) and as `mailboxMissing: true`
+ * from mailboxOpen()/getMailboxLock() on a NO SELECT (imap-flow.js). Both
+ * shapes are classified by isMailboxNotFound below — no message-text matching.
+ */
+export class MailboxNotFoundError extends MailError {
+  readonly mailboxMissing = true;
+  readonly code = 'NotFound';
+  constructor(message: string) {
+    super(message);
+    this.name = 'MailboxNotFoundError';
+  }
+}
+
+export function isMailboxNotFound(error: unknown): boolean {
+  if (error instanceof MailboxNotFoundError) return true;
+  if (typeof error !== 'object' || error === null) return false;
+  const candidate = error as { code?: unknown; mailboxMissing?: unknown };
+  return candidate.mailboxMissing === true || candidate.code === 'NotFound';
+}
+
 export type ImapClient = Pick<
   ImapFlow,
   | 'connect'
   | 'logout'
   | 'list'
+  | 'status'
   | 'getMailboxLock'
   | 'search'
+  | 'fetch'
   | 'fetchOne'
   | 'append'
   | 'messageMove'
@@ -81,6 +106,68 @@ export interface MessageMeta {
   flags: string[];
 }
 
+/** Identity + head of a mailbox for MCP Events subscriptions (see src/events.ts). */
+export interface WatchSnapshot {
+  uidValidity: number;
+  /** UID the next arriving message will receive; the current head is uidNext - 1. */
+  uidNext: number;
+}
+
+/** Minimal envelope metadata for one watched message. Never contains body, HTML or attachments. */
+export interface WatchedMessageMeta {
+  uid: number;
+  subject: string;
+  /** Sender address strings (envelope `from`, falling back to `sender`); addresses when present. */
+  from: string[];
+  /** Envelope/InternalDate as ISO string, or null when neither is available. */
+  date: string | null;
+  flags: string[];
+  messageId: string | null;
+}
+
+export interface MailSinceResult {
+  uidValidity: number;
+  uidNext: number;
+  /** Messages with UID > the requested afterUid, ascending by UID, capped at the requested limit. */
+  messages: WatchedMessageMeta[];
+  /**
+   * True when more work remains beyond this batch: either the cap+1 peek
+   * found another existing message, or the bounded UID span was exhausted
+   * before reaching the STATUS head (spanEnd < uidNext-1). Never inferred
+   * from the returned length — vanished UIDs must not look like "caught up".
+   * Callers may only advance to uidNext-1 when this is false.
+   *
+   * Progress guarantee: hasMore === true implies progress was made, i.e.
+   * messages is non-empty OR scannedThrough > afterUid — a caller that
+   * advances its watermark by both may repoll immediately without spinning.
+   */
+  hasMore: boolean;
+  /**
+   * Highest UID this poll has provably scanned, or null. Set ONLY when the
+   * ranged FETCH exhausted without the cap+1 peek breaking early: then
+   * every existing message with UID <= scannedThrough was returned, and
+   * any gaps in between are nonexistent (vanished/never-assigned) UIDs
+   * that never appear in a FETCH, so no message can be skipped by
+   * advancing a watermark to scannedThrough (same UIDVALIDITY only).
+   * Null when the peek broke early (the rest of the span was not scanned).
+   * In the idle no-FETCH case (head <= afterUid) scannedThrough = head.
+   */
+  scannedThrough: number | null;
+}
+
+/** Hard cap for one watcher poll batch so a backlog cannot turn into an unbounded fetch. */
+export const MAX_WATCH_BATCH = 50;
+
+/**
+ * UID span of one watcher poll's ranged FETCH: at most this many UIDs of
+ * wire work per poll. A small multiple of MAX_WATCH_BATCH (256 ≈ 5×50):
+ * worst-case discarded envelopes per poll <= span, and draining a dense
+ * backlog of B messages costs ~(SPAN/cap)·B of wire work in total
+ * instead of ~B²/100 for an unbounded range re-fetched (and discarded
+ * past the peek) on every poll.
+ */
+export const WATCH_SPAN = 256;
+
 export interface ReadMessageResult {
   uid: number;
   subject: string;
@@ -108,6 +195,37 @@ export interface SendResult extends SendPreview {
   sentCopy?: { folder: string; uid: number | null; ok: boolean; error?: string };
 }
 
+export type ListFoldersResult = Array<{
+  path: string;
+  name: string;
+  delimiter: string;
+  flags: string[];
+  specialUse: string | null;
+}>;
+
+export interface CreateDraftResult {
+  account: string;
+  folder: string;
+  uid: number | null;
+  preview: SendPreview;
+}
+
+export interface MarkFlagsResult {
+  uid: number;
+  flags: { added: string[]; removed: string[] };
+}
+
+export interface MoveResult {
+  uid: number;
+  destination: string;
+  moved: boolean;
+}
+
+export interface DeleteResult {
+  uid: number;
+  deleted: boolean;
+}
+
 const ENV_KEY_FIELDS = ['passwordEnv', 'accessTokenEnv', 'refreshTokenEnv', 'clientSecretEnv'] as const;
 const ALLOWED_FLAGS = new Set(['\\Seen', '\\Flagged', '\\Answered']);
 
@@ -121,11 +239,47 @@ function assertMailbox(mailbox: string): void {
   }
 }
 
-function addressStrings(addresses: Array<{ name?: string; address?: string }> | undefined): string[] {
+type EnvelopeAddressLike = { name?: string | null; address?: string | null };
+
+function addressStrings(addresses: Array<EnvelopeAddressLike> | undefined | null): string[] {
   if (!addresses) {
     return [];
   }
   return addresses.map((entry) => entry.address ?? entry.name ?? '').filter((value) => value.length > 0);
+}
+
+/** ISO date for an envelope/internal date, or null when absent/invalid. Shared pure helper. */
+function isoDateString(raw: Date | string | null | undefined): string | null {
+  if (!raw) return null;
+  const parsed = raw instanceof Date ? raw : new Date(raw);
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+}
+
+/** Minimal structural shape of one fetched message needed for watcher/search metadata. */
+interface EnvelopeFetchLike {
+  uid: number;
+  envelope?: {
+    subject?: string | null;
+    from?: EnvelopeAddressLike[] | null;
+    sender?: EnvelopeAddressLike[] | null;
+    to?: EnvelopeAddressLike[] | null;
+    date?: Date | string | null;
+    messageId?: string | null;
+  } | null;
+  flags?: Iterable<string> | null;
+  internalDate?: Date | string | null;
+}
+
+/** Envelope -> watcher metadata mapping, shared by the watcher methods. Never touches source/body. */
+function toWatchedMeta(message: EnvelopeFetchLike): WatchedMessageMeta {
+  return {
+    uid: message.uid,
+    subject: message.envelope?.subject ?? '',
+    from: addressStrings(message.envelope?.from ?? message.envelope?.sender),
+    date: isoDateString(message.envelope?.date ?? message.internalDate),
+    flags: [...(message.flags ?? [])],
+    messageId: message.envelope?.messageId ?? null,
+  };
 }
 
 function headerRecord(headerLines: ReadonlyArray<{ key: string; line: string }>): Record<string, string> {
@@ -141,6 +295,18 @@ function domainOf(address: string): string {
   return at >= 0 && at < address.length - 1 ? address.slice(at + 1).toLowerCase() : 'localhost';
 }
 
+/**
+ * Explicit IMAP socket inactivity timeout (5 minutes, the ImapFlow default,
+ * pinned here so library default drift cannot silently change it).
+ * ImapFlow's socketTimeout arms `socket.setTimeout` (inactivity, not a
+ * per-command budget): the timeout handler re-arms while a fetch response
+ * is being processed, NOOP-probes when a lock/download is merely quiet,
+ * and only errors when an in-flight command is truly stuck. A long
+ * `read_message` download that keeps delivering (or draining) data is
+ * therefore not truncated by this value.
+ */
+export const IMAP_SOCKET_TIMEOUT_MS = 5 * 60 * 1000;
+
 function buildImapClient(_account: string, config: AccountConfig, auth: ResolvedAuth): ImapClient {
   const imapAuth =
     auth.method === 'password'
@@ -152,6 +318,7 @@ function buildImapClient(_account: string, config: AccountConfig, auth: Resolved
     secure: config.imap.secure,
     auth: imapAuth,
     logger: false,
+    socketTimeout: IMAP_SOCKET_TIMEOUT_MS,
   });
 }
 
@@ -430,17 +597,148 @@ export class MailService {
         if (!message) {
           continue;
         }
-        const date = message.envelope?.date ?? message.internalDate;
         results.push({
           uid: message.uid,
           subject: message.envelope?.subject ?? '',
           from: addressStrings(message.envelope?.from),
           to: addressStrings(message.envelope?.to),
-          date: date ? new Date(date).toISOString() : null,
+          date: isoDateString(message.envelope?.date ?? message.internalDate),
           flags: [...(message.flags ?? [])],
         });
       }
       return results;
+    } finally {
+      lock.release();
+    }
+  }
+
+  /** Mailbox lock for the watcher path, classifying a missing mailbox permanently. */
+  private async acquireWatchLock(client: ImapClient, account: string, mailbox: string) {
+    try {
+      return await client.getMailboxLock(mailbox);
+    } catch (error) {
+      if (isMailboxNotFound(error)) {
+        throw new MailboxNotFoundError(`Mailbox "${mailbox}" does not exist for account "${account}"`);
+      }
+      this.fail(`Opening mailbox "${mailbox}" for account "${account}" failed`, error);
+    }
+  }
+
+  /** UIDVALIDITY/UIDNEXT status for the watcher path, classifying a missing mailbox permanently. Caller holds the lock. */
+  private async watchStatus(client: ImapClient, account: string, mailbox: string): Promise<WatchSnapshot> {
+    let status: Awaited<ReturnType<ImapClient['status']>>;
+    try {
+      status = await client.status(mailbox, { uidValidity: true, uidNext: true, messages: true });
+    } catch (error) {
+      if (isMailboxNotFound(error)) {
+        throw new MailboxNotFoundError(`Mailbox "${mailbox}" does not exist for account "${account}"`);
+      }
+      this.fail(`Mailbox status for account "${account}" failed`, error);
+    }
+    if (!status || status.uidValidity === undefined || status.uidNext === undefined) {
+      throw new MailError(`Mailbox status for account "${account}" did not return UIDVALIDITY/UIDNEXT`);
+    }
+    const uidValidity = Number(status.uidValidity);
+    const uidNext = Number(status.uidNext);
+    if (!Number.isSafeInteger(uidValidity) || !Number.isSafeInteger(uidNext) || uidNext < 1) {
+      throw new MailError(`Mailbox status for account "${account}" returned invalid UIDVALIDITY/UIDNEXT`);
+    }
+    return { uidValidity, uidNext };
+  }
+
+  /**
+   * Snapshot UIDVALIDITY/UIDNEXT of a mailbox under a brief mailbox lock.
+   * Used by MCP Events subscriptions to establish a start position without
+   * fetching any message content.
+   */
+  async watchSnapshot(account: string, mailbox: string): Promise<WatchSnapshot> {
+    assertMailbox(mailbox);
+    const client = await this.imap(account);
+    const lock = await this.acquireWatchLock(client, account, mailbox);
+    try {
+      return await this.watchStatus(client, account, mailbox);
+    } finally {
+      lock.release();
+    }
+  }
+
+  /**
+   * Minimal envelope metadata for messages with UID > afterUid, ascending.
+   * Fetches envelope/flags/internalDate only (never the RFC822 source), under
+   * a mailbox lock held for the whole bounded batch and released afterwards.
+   * The snapshot is taken under the same lock so callers can advance their
+   * watermark safely. Filtering by sender/subject/unseen is left to the
+   * caller (src/events.ts) because the envelopes are fetched anyway.
+   *
+   * One ranged UID FETCH over (afterUid, spanEnd] with
+   * spanEnd = min(head, afterUid + WATCH_SPAN) and head = uidNext-1 from
+   * the same-lock STATUS collects at most limit+1 existing messages: the
+   * extra peeked message proves hasMore without ever materialising the
+   * whole backlog, and the wire work per poll is bounded by the span —
+   * a sparse UID space (distant next message) costs one span of FETCH
+   * per poll, never a scan of the whole gap. Vanished UIDs simply never
+   * appear in a FETCH, so they cannot shrink the batch and make a caller
+   * mistake a partial batch for "caught up". Producer contract:
+   * scannedThrough is set (to spanEnd) only when the generator exhausted
+   * without the peek breaking early — every existing message <= spanEnd
+   * was then returned, so a same-UIDVALIDITY caller may advance its
+   * watermark to scannedThrough without skipping anything; a peek break
+   * yields scannedThrough = null and hasMore = true, exhaustion yields
+   * hasMore = (spanEnd < head). Hence hasMore === true always implies
+   * progress (messages non-empty or scannedThrough > afterUid). When the
+   * STATUS head is at or below afterUid the mailbox is provably empty
+   * for this watermark and no FETCH is issued at all (scannedThrough =
+   * head, hasMore = false). IMAP FETCH answers arrive in sequence order;
+   * the collected <=limit+1 items are sorted in memory as a safeguard.
+   */
+  async listMailSince(
+    account: string,
+    mailbox: string,
+    afterUid: number,
+    limit = MAX_WATCH_BATCH,
+  ): Promise<MailSinceResult> {
+    assertMailbox(mailbox);
+    if (!Number.isSafeInteger(afterUid) || afterUid < 0) {
+      throw new MailError('Invalid "afterUid" for mail watcher (expected a non-negative integer UID)');
+    }
+    const capped = Number.isSafeInteger(limit) ? Math.min(Math.max(limit, 1), MAX_WATCH_BATCH) : MAX_WATCH_BATCH;
+    const client = await this.imap(account);
+    const lock = await this.acquireWatchLock(client, account, mailbox);
+    try {
+      const { uidValidity, uidNext } = await this.watchStatus(client, account, mailbox);
+      const head = uidNext - 1;
+      if (head <= afterUid) {
+        // Exhausted-with-no-fetch case: scannedThrough = head keeps the
+        // consumer's progress logic uniform (advance by max(), no regress).
+        return { uidValidity, uidNext, messages: [], hasMore: false, scannedThrough: head };
+      }
+      const spanEnd = Math.min(head, afterUid + WATCH_SPAN);
+      const collected: WatchedMessageMeta[] = [];
+      let brokeEarly = false;
+      for await (const message of client.fetch(
+        `${afterUid + 1}:${spanEnd}`,
+        { uid: true, envelope: true, flags: true, internalDate: true },
+        { uid: true },
+      )) {
+        if (!message || typeof message.uid !== 'number' || !Number.isSafeInteger(message.uid)) {
+          continue;
+        }
+        collected.push(toWatchedMeta(message as EnvelopeFetchLike));
+        if (collected.length > capped) {
+          brokeEarly = true;
+          break;
+        }
+      }
+      collected.sort((a, b) => a.uid - b.uid);
+      // peeked ⟺ brokeEarly: the break happens exactly on the cap+1-th push.
+      const peeked = collected.length > capped;
+      return {
+        uidValidity,
+        uidNext,
+        messages: peeked ? collected.slice(0, capped) : collected,
+        hasMore: peeked ? true : spanEnd < head,
+        scannedThrough: brokeEarly ? null : spanEnd,
+      };
     } finally {
       lock.release();
     }
