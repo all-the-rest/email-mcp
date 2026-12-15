@@ -6,7 +6,7 @@ Ein **stdio-MCP-Server** für beliebige IMAP-/SMTP-Postfächer. Er bietet MCP-To
 
 **Sicherheitsmodell: Deny-by-default beim Senden.** Ohne explizite Allowlist wird nichts versendet. Deny-Regeln gewinnen immer. Secrets stehen niemals in der Konfigurationsdatei und niemals im Repository, sondern nur als Umgebungsvariablen aus einem Secret-Store.
 
-Das Paket ist veröffentlicht als `@all-the.rest/email-mcp@0.2.1` und wird über `npx -y @all-the.rest/email-mcp` installiert. Diese Anleitung beschreibt die **Nutzung** des Pakets; ein Publish wird hier nicht ausgeführt.
+Das Paket ist veröffentlicht als `@all-the.rest/email-mcp@0.2.2` und wird über `npx -y @all-the.rest/email-mcp` installiert. Diese Anleitung beschreibt die **Nutzung** des Pakets; ein Publish wird hier nicht ausgeführt.
 
 ## Installation
 
