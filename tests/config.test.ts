@@ -58,6 +58,7 @@ describe('loadConfig', () => {
     expect(config.accounts.work?.sentFolder).toBe('Sent');
     expect(config.accounts.work?.allowDelete).toBe(false);
     expect(config.security.send.applyToDrafts).toBe(true);
+    expect(config.security.send.allowSelf).toBe(false);
     expect(config.security.send.maxRecipients).toBe(20);
     expect(config.security.send.maxAttachmentBytes).toBe(10485760);
     expect(config.audit.stderr).toBe(true);
@@ -120,6 +121,46 @@ describe('loadConfig', () => {
     expect(() =>
       loadConfig({ configPath: writeConfig(config), env: { ...env, WORK_REFRESH_TOKEN: 'refresh' } }),
     ).toThrow(/must use https:\/\//);
+  });
+
+  it('accepts allowSelf=true and wildcard/plain domain rules', () => {
+    const config = JSON.parse(JSON.stringify(validConfig())) as {
+      security: { send: { allow: unknown; deny: unknown; allowSelf: unknown } };
+    };
+    config.security.send.allow = [
+      { domain: '*.corp.example' },
+      { domain: 'corp.example' },
+      { domain: 'Example.COM' },
+      { domain: 'a-b.example.com' },
+    ];
+    config.security.send.deny = [{ domain: '*.bad.corp.example' }];
+    config.security.send.allowSelf = true;
+    const loaded = loadConfig({ configPath: writeConfig(config), env });
+    expect(loaded.security.send.allowSelf).toBe(true);
+    expect(loaded.security.send.allow).toEqual(config.security.send.allow);
+    expect(loaded.security.send.deny).toEqual(config.security.send.deny);
+  });
+
+  it('rejects malformed domain rules at load time', () => {
+    for (const domain of [
+      '*',
+      '*.',
+      '**.example.com',
+      'exam*ple.com',
+      '*example.com',
+      'a..b.com',
+      '-bad.example.com',
+      'bad-.example.com',
+      '.example.com',
+      'example.com.',
+    ]) {
+      const config = JSON.parse(JSON.stringify(validConfig())) as {
+        security: { send: { allow: unknown } };
+      };
+      config.security.send.allow = [{ domain }];
+      expect(() => loadConfig({ configPath: writeConfig(config), env }), domain).toThrow(ConfigError);
+      expect(() => loadConfig({ configPath: writeConfig(config), env }), domain).toThrow(/Invalid configuration structure/);
+    }
   });
 
   it('denies everything when no security section is configured', () => {

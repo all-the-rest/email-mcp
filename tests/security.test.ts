@@ -20,6 +20,7 @@ function policy(overrides: Partial<SendPolicy> = {}): SendPolicy {
     maxAttachments: 10,
     maxAttachmentBytes: 10485760,
     applyToDrafts: true,
+    allowSelf: false,
     ...overrides,
   };
 }
@@ -73,11 +74,164 @@ describe('evaluateRecipients', () => {
     expect(evaluateRecipients(['ok@example.com'], rules).allowed).toBe(true);
   });
 
+  it('matches a wildcard domain only for strict subdomains, never the apex or lookalikes', () => {
+    const rules = policy({ allow: [{ domain: '*.corp.example' }] });
+    expect(evaluateRecipients(['svc@alerts.corp.example'], rules).decisions[0]).toMatchObject({
+      allowed: true,
+      reason: 'allow:domain',
+    });
+    expect(evaluateRecipients(['a@deep.sub.corp.example'], rules).allowed).toBe(true);
+    expect(evaluateRecipients(['a@corp.example'], rules).decisions[0]).toMatchObject({
+      allowed: false,
+      reason: 'not-allowed: no allow rule matched',
+    });
+    expect(evaluateRecipients(['a@evilexample.org'], rules).allowed).toBe(false);
+    expect(evaluateRecipients(['a@corp.example.evil.com'], rules).allowed).toBe(false);
+    expect(evaluateRecipients(['a@notcorp.example'], rules).allowed).toBe(false);
+  });
+
+  it('keeps plain domain rules exact-only (subdomains are not implied)', () => {
+    const rules = policy({ allow: [{ domain: 'corp.example' }] });
+    expect(evaluateRecipients(['a@corp.example'], rules).allowed).toBe(true);
+    expect(evaluateRecipients(['a@alerts.corp.example'], rules).allowed).toBe(false);
+  });
+
+  it('matches wildcard domains case-insensitively', () => {
+    const rules = policy({ allow: [{ domain: '*.Corp.Example' }] });
+    expect(evaluateRecipients(['svc@ALERTS.CORP.EXAMPLE'], rules).allowed).toBe(true);
+  });
+
+  it('lets a wildcard deny rule win over allow rules and over allowSelf', () => {
+    const exactAllow = policy({
+      allow: ['svc@alerts.corp.example'],
+      deny: [{ domain: '*.corp.example' }],
+    });
+    expect(evaluateRecipients(['svc@alerts.corp.example'], exactAllow).decisions[0]).toMatchObject({
+      allowed: false,
+      reason: 'deny:domain',
+    });
+
+    const selfRules = policy({
+      allow: [],
+      allowSelf: true,
+      deny: [{ domain: '*.corp.example' }],
+    });
+    expect(
+      evaluateRecipients(['svc@alerts.corp.example'], selfRules, { ownAddress: 'svc@alerts.corp.example' })
+        .decisions[0],
+    ).toMatchObject({ allowed: false, reason: 'deny:domain' });
+  });
+
+  it('rejects malformed domain rules constructed programmatically instead of silently ignoring them', () => {
+    for (const domain of ['*', '*.', '**.corp.example', 'exam*ple.com', '*example.com', 'a..b.com']) {
+      const rules = policy({ allow: [{ domain }] });
+      expect(() => evaluateRecipients(['a@corp.example'], rules)).toThrow(/Invalid domain recipient rule/);
+    }
+    const result = validateMessage(
+      { to: ['a@corp.example'] },
+      policy({ allow: [{ domain: 'exam*ple.com' }] }),
+    );
+    expect(result.allowed).toBe(false);
+    expect(result.reasons.join(' | ')).toMatch(/Invalid domain recipient rule/);
+  });
+
   it('rejects more than 100 regex rules and regexes longer than 256 characters', () => {
     const many = policy({ allow: Array.from({ length: 101 }, () => ({ regex: 'a' })) });
     expect(() => evaluateRecipients(['a@example.com'], many)).toThrow(/Too many regex/);
     const long = policy({ allow: [{ regex: 'a'.repeat(257) }] });
     expect(() => evaluateRecipients(['a@example.com'], long)).toThrow(/maximum length/);
+  });
+});
+
+describe('evaluateRecipients with allowSelf', () => {
+  const own = 'user@example.com';
+
+  it('allows the own address with an empty allow list (reason allow:self)', () => {
+    const result = evaluateRecipients(['user@example.com'], policy({ allow: [], allowSelf: true }), {
+      ownAddress: own,
+    });
+    expect(result.allowed).toBe(true);
+    expect(result.decisions[0]).toMatchObject({ allowed: true, reason: 'allow:self' });
+  });
+
+  it('still denies by default when allowSelf is false and allow is empty', () => {
+    const result = evaluateRecipients(['user@example.com'], policy({ allow: [], allowSelf: false }), {
+      ownAddress: own,
+    });
+    expect(result.allowed).toBe(false);
+    expect(result.decisions[0]?.reason).toMatch(/deny-by-default/);
+  });
+
+  it('denies non-self recipients by default when allow is empty despite allowSelf', () => {
+    const result = evaluateRecipients(['other@example.com'], policy({ allow: [], allowSelf: true }), {
+      ownAddress: own,
+    });
+    expect(result.allowed).toBe(false);
+    expect(result.decisions[0]?.reason).toMatch(/deny-by-default/);
+  });
+
+  it('lets an exact deny rule win over allowSelf', () => {
+    const result = evaluateRecipients(
+      ['user@example.com'],
+      policy({ allow: [], allowSelf: true, deny: ['user@example.com'] }),
+      { ownAddress: own },
+    );
+    expect(result.decisions[0]).toMatchObject({ allowed: false, reason: 'deny:exact' });
+  });
+
+  it('matches the own address case-insensitively', () => {
+    const result = evaluateRecipients(['user@example.com'], policy({ allow: [], allowSelf: true }), {
+      ownAddress: 'USER@Example.COM',
+    });
+    expect(result.decisions[0]).toMatchObject({ allowed: true, reason: 'allow:self' });
+  });
+
+  it('never matches an invalid own address and does not throw', () => {
+    const rules = policy({ allow: [], allowSelf: true });
+    for (const ownAddress of ['alice', '', undefined]) {
+      expect(() =>
+        evaluateRecipients(['alice@example.com'], rules, { ownAddress }),
+      ).not.toThrow();
+      const result = evaluateRecipients(['alice@example.com'], rules, { ownAddress });
+      expect(result.allowed).toBe(false);
+      expect(result.decisions[0]?.reason).toMatch(/deny-by-default/);
+    }
+  });
+
+  it('pins allow:self as the reason when an exact allow rule would also match (self is checked first)', () => {
+    const result = evaluateRecipients(
+      ['user@example.com'],
+      policy({ allow: ['user@example.com'], allowSelf: true }),
+      { ownAddress: own },
+    );
+    expect(result.decisions[0]).toMatchObject({ allowed: true, reason: 'allow:self' });
+  });
+
+  it('composes with the general allow whitelist instead of replacing it', () => {
+    const rules = policy({ allow: ['alice@example.com'], allowSelf: true });
+    expect(evaluateRecipients(['alice@example.com'], rules, { ownAddress: own }).decisions[0]).toMatchObject({
+      allowed: true,
+      reason: 'allow:exact',
+    });
+    expect(evaluateRecipients(['user@example.com'], rules, { ownAddress: own }).decisions[0]).toMatchObject({
+      allowed: true,
+      reason: 'allow:self',
+    });
+    expect(evaluateRecipients(['bob@example.com'], rules, { ownAddress: own }).decisions[0]).toMatchObject({
+      allowed: false,
+      reason: 'not-allowed: no allow rule matched',
+    });
+  });
+
+  it('allows the own address in cc and bcc via validateMessage', () => {
+    const rules = policy({ allow: [], allowSelf: true });
+    const result = validateMessage(
+      { to: ['user@example.com'], cc: ['user@example.com'], bcc: ['user@example.com'] },
+      rules,
+      { ownAddress: own },
+    );
+    expect(result.allowed).toBe(true);
+    expect(result.decisions.map((decision) => decision.reason)).toEqual(['allow:self', 'allow:self', 'allow:self']);
   });
 });
 

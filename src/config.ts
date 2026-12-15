@@ -89,9 +89,24 @@ const accountSchema = z
   })
   .strict();
 
+// A domain rule is either a plain domain ("corp.example", exact match only) or a wildcard
+// domain ("*.corp.example", strict subdomains only). Labels are LDH (letters/digits/hyphens,
+// alphanumeric at both ends, 1-63 chars). Keep in sync with DOMAIN_RULE_PATTERN in security.ts,
+// which re-validates programmatically constructed policies at runtime.
+const DOMAIN_RULE_PATTERN =
+  /^(?:\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
+
 const recipientRuleSchema = z.union([
   z.string().min(1).max(320),
-  z.object({ domain: z.string().min(1).max(253) }).strict(),
+  z
+    .object({
+      domain: z
+        .string()
+        .min(1)
+        .max(253)
+        .regex(DOMAIN_RULE_PATTERN, 'must be a valid domain or a "*.domain" wildcard'),
+    })
+    .strict(),
   z.object({ regex: z.string().min(1).max(256) }).strict(),
 ]);
 
@@ -106,6 +121,9 @@ const sendPolicySchema = z
     maxAttachments: z.number().int().nonnegative().default(10),
     maxAttachmentBytes: z.number().int().positive().default(10485760),
     applyToDrafts: z.boolean().default(true),
+    // Additive shortcut on top of the allow whitelist: also allow the sending account's
+    // own address (smtp.auth.user). Never replaces allow rules; deny rules still win.
+    allowSelf: z.boolean().default(false),
   })
   .strict();
 

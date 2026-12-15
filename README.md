@@ -91,12 +91,48 @@ Die wichtigsten Felder im Überblick; vollständige Beispiele stehen in [`config
 | `accounts.<name>.*.auth.refreshTokenEnv` | Name der ENV-Variable mit dem Refresh-Token (mit `tokenUrl`, `clientId`, `clientSecretEnv`, `scope`) |
 | `accounts.<name>.draftsFolder` / `.sentFolder` | Ordnernamen für Entwürfe und Gesendetes |
 | `accounts.<name>.allowDelete` | `delete_message` nur mit `true` (zusätzlich `UIDPLUS` nötig) |
-| `security.send.allow` / `.deny` | Erlaubte bzw. gesperrte Empfänger; `deny` gewinnt, ohne `allow` wird nichts gesendet |
+| `security.send.allow` / `.deny` | **Empfänger-Whitelist für den Versand** (`allow`) bzw. Sperrliste (`deny`); `deny` gewinnt immer, ohne passende `allow`-Regel wird nichts gesendet. Muster: exakte Adresse, `{domain}` (exakt) oder `{domain: "*.sub"}` (nur Subdomains), `{regex}` (empfohlen verankert: `^...$`, siehe unten), `@listenname` aus `recipientLists` |
 | `security.send.recipientLists` | Benannte Empfängergruppen: in `to`/`cc`/`bcc` als `@name` verwenden; die aufgelösten Adressen werden dann gegen Allow/Deny geprüft |
 | `security.send.applyToDrafts` | Empfängerpolicy auch auf `create_draft` anwenden (Default: `true`) |
+| `security.send.allowSelf` | Zusätzlich die eigene Konto-Adresse (`smtp.auth.user` des sendenden Kontos) erlauben – Shortcut obendrauf, ersetzt die Whitelist nicht; `deny` gewinnt auch hier (Default: `false`) |
 | `EMAIL_MCP_CONFIG` | Pfad zur Config-Datei (Default: `~/.config/email-mcp/config.json`) |
 | `EMAIL_MCP_DEBUG` | `1` aktiviert zusätzliche Startmeldungen auf stderr |
 | `EMAIL_MCP_AUDIT_LOG` | Audit-Ausgabe auf stderr abschalten mit `false` (Default: an) |
+
+### Empfänger-Whitelist (`security.send.allow`)
+
+Der Versand ist über die Whitelist in der Server-Konfiguration (`security.send.allow` in der per `EMAIL_MCP_CONFIG` bzw. `~/.config/email-mcp/config.json` geladenen Datei) vollständig steuerbar – beliebige Empfänger, nicht nur die eigene Adresse. In `allow` (und `deny`) stehen Muster:
+
+- exakte Adressen einzelner Personen oder Automatisierungsadressen, z. B. `"alerts@example.com"` (case-insensitive);
+- `{ "domain": "corp.example" }` – genau diese Domain, **keine** Subdomains;
+- `{ "domain": "*.corp.example" }` – nur strikte Subdomains auf Dot-Grenze (`alerts.corp.example`, `a.b.corp.example`), **nicht** die Apex-Domain `corp.example` selbst (dafür die exakte Domain-Regel zusätzlich aufnehmen) und keine Lookalikes (`evilexample.org`, `corp.example.evil.com`);
+- `{ "regex": "^...$" }` – Regex-Regeln werden **unverankert** per `RegExp.test` geprüft (Teilstring genügt!), Muster daher immer mit `^` und `$` verankern;
+- `"@name"` aus `security.send.recipientLists` – die aufgelösten Mitglieder werden wie direkte Adressen geprüft.
+
+`deny`-Regeln gewinnen immer, auch gegen `allow` und gegen `allowSelf`. `allowSelf` ist nur ein bequemer Zusatz obendrauf: Er erlaubt die `smtp.auth.user`-Adresse des jeweils sendenden Kontos, ohne sie pro Konto in die Whitelist kopieren zu müssen.
+
+Beispiel 1 – nur an sich selbst senden (Self-only):
+
+```json
+{ "security": { "send": { "allow": [], "allowSelf": true } } }
+```
+
+Nur die eigene Konto-Adresse ist erlaubt, alles andere wird per Deny-by-default abgelehnt (`deny`-Regeln können zusätzlich greifen).
+
+Beispiel 2 – nur intern senden (Interne Adressen/Domains):
+
+```json
+{
+  "security": {
+    "send": {
+      "allow": [{ "domain": "corp.example" }, { "domain": "*.corp.example" }],
+      "allowSelf": true
+    }
+  }
+}
+```
+
+Interne Adressen inklusive der eigenen sind erlaubt, Externe werden per Deny-by-default abgelehnt; `deny` schlägt weiterhin alles.
 
 ## Client-Konfiguration
 
@@ -338,12 +374,12 @@ Die Automation selbst wird in OpenCode angelegt, nicht in diesem Server – die 
 - „Erstelle einen Entwurf an alice@example.com mit dem Betreff ‚Rückfragen‘.“
 - „Prüfe das Senden dieser Nachricht mit `dryRun: true`.“
 
-Der Assistent darf `send_message` **ohne** `dryRun` erst nach deiner ausdrücklichen Freigabe aufrufen. Ohne Allowlist wird ohnehin nichts gesendet.
+Der Assistent darf `send_message` **ohne** `dryRun` erst nach deiner ausdrücklichen Freigabe aufrufen. Ohne passende Allow-Regel (oder `allowSelf` für die eigene Adresse) wird ohnehin nichts gesendet.
 
 ## Sicherheitsmodell
 
-- **Deny-by-default:** Ohne `security.send.allow` wird nichts gesendet; `deny` gewinnt immer gegenüber `allow`.
-- Exakte Adressen (case-insensitive), Domains (exakt, nicht rekursiv) und Regexe (mit `i`-Flag, max. 256 Zeichen, max. 100 Regex-Regeln) sind erlaubt. Unbekannte `@listen` werden abgelehnt.
+- **Deny-by-default:** Ohne passende Regel in der Empfänger-Whitelist `security.send.allow` wird nichts gesendet; `deny` gewinnt immer gegenüber `allow` und `allowSelf`.
+- Exakte Adressen (case-insensitive), Domains (exakt, nicht rekursiv; per `"*.subdomain"` dagegen nur strikte Subdomains, Apex ausgenommen) und Regexe (mit `i`-Flag, max. 256 Zeichen, max. 100 Regex-Regeln) sind erlaubt. Regexe werden unverankert geprüft und sollten daher mit `^...$` verankert sein. Unbekannte `@listen` werden abgelehnt. `security.send.allowSelf` erlaubt zusätzlich die eigene Konto-Adresse pro Konto (`smtp.auth.user`), ersetzt die Whitelist aber nicht.
 - Der Absender (`from`) stammt immer aus dem konfigurierten Konto und kann nicht über Tool-Argumente überschrieben werden.
 - CRLF/Header-Injection in Adressen, Betreff und Attachment-Metadaten werden abgelehnt; Nachrichtentexte dürfen Zeilenumbrüche enthalten.
 - Größen- und Anzahllimits für Empfänger, Betreff, Body und Attachments kommen aus der Policy; Base64-Anhänge werden strikt validiert.

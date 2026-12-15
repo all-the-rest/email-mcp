@@ -49,6 +49,13 @@ export interface MessageInput {
 export interface ValidateOptions {
   /** When false, only structural limits are checked (used for drafts when applyToDrafts=false). */
   enforceRecipients?: boolean;
+  /** The sending account's own address (smtp.auth.user); enables the allowSelf shortcut when policy.allowSelf is set. */
+  ownAddress?: string;
+}
+
+export interface EvaluateOptions {
+  /** The sending account's own address (smtp.auth.user); enables the allowSelf shortcut when policy.allowSelf is set. */
+  ownAddress?: string;
 }
 
 export interface ValidatedMessage {
@@ -130,6 +137,11 @@ export function resolveRecipients(
   return resolved;
 }
 
+// Same LDH domain / "*.domain" wildcard shape as DOMAIN_RULE_PATTERN in config.ts (kept in
+// sync deliberately: config.ts validates at load time, this re-validates programmatic policies).
+const DOMAIN_RULE_PATTERN =
+  /^(?:\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
+
 function ruleMatch(address: string, rule: RecipientRule, prefix: 'allow' | 'deny'): string | null {
   try {
     if (typeof rule === 'string') {
@@ -137,7 +149,21 @@ function ruleMatch(address: string, rule: RecipientRule, prefix: 'allow' | 'deny
     }
     if ('domain' in rule) {
       const domain = address.slice(address.lastIndexOf('@') + 1);
-      return domain === rule.domain.trim().toLowerCase() ? `${prefix}:domain` : null;
+      const ruleDomain = rule.domain.trim().toLowerCase();
+      if (!DOMAIN_RULE_PATTERN.test(ruleDomain)) {
+        // Mirror the invalid-regex handling: fail loudly (converted to a policy denial by
+        // validateMessage) instead of silently never matching. Config files are already
+        // rejected at load time; this guards programmatically constructed policies.
+        throw new SecurityError('Invalid domain recipient rule in configuration');
+      }
+      if (ruleDomain.startsWith('*.')) {
+        // Wildcard: strict subdomain at a dot boundary only. endsWith('.' + suffix) excludes
+        // the apex itself and lookalikes (evilexample.org, corp.example.evil.com); any depth
+        // of subdomain matches. The reason stays `${prefix}:domain` (it is still a domain rule).
+        const suffix = ruleDomain.slice(2);
+        return domain.endsWith(`.${suffix}`) ? `${prefix}:domain` : null;
+      }
+      return domain === ruleDomain ? `${prefix}:domain` : null;
     }
     const pattern = rule.regex;
     if (pattern.length > 256) {
@@ -162,7 +188,22 @@ function firstMatch(address: string, rules: readonly RecipientRule[], prefix: 'a
   return null;
 }
 
-export function evaluateRecipients(recipients: readonly string[], policy: SendPolicy): RecipientEvaluation {
+export function evaluateRecipients(
+  recipients: readonly string[],
+  policy: SendPolicy,
+  options: EvaluateOptions = {},
+): RecipientEvaluation {
+  // Normalize the account's own address once; an invalid value (plain username, empty, …)
+  // simply never matches (fail closed) instead of throwing.
+  let normalizedOwn: string | undefined;
+  if (options.ownAddress !== undefined) {
+    try {
+      normalizedOwn = normalizeAddress(options.ownAddress);
+    } catch {
+      normalizedOwn = undefined;
+    }
+  }
+
   const rules = [...policy.allow, ...policy.deny];
   const regexCount = rules.filter((rule): rule is { regex: string } => typeof rule !== 'string' && 'regex' in rule).length;
   if (regexCount > 100) {
@@ -179,9 +220,20 @@ export function evaluateRecipients(recipients: readonly string[], policy: SendPo
       continue;
     }
 
+    // Decision order per recipient:
+    //   (1) deny rules — always win, including over allowSelf and allow rules;
+    //   (2) allowSelf — the sending account's own address (additive shortcut on top of the
+    //       allow whitelist; checked before the empty-allow branch so allow:[] + allowSelf:true
+    //       is a self-only policy);
+    //   (3) deny-by-default when no allow rules are configured;
+    //   (4) allow rules; otherwise not-allowed.
     const denyReason = firstMatch(address, policy.deny, 'deny');
     if (denyReason) {
       decisions.push({ address, allowed: false, reason: denyReason });
+      continue;
+    }
+    if (policy.allowSelf && normalizedOwn && address === normalizedOwn) {
+      decisions.push({ address, allowed: true, reason: 'allow:self' });
       continue;
     }
     if (policy.allow.length === 0) {
@@ -241,7 +293,7 @@ export function validateMessage(
   let decisions: RecipientDecision[];
   if (enforceRecipients) {
     try {
-      const evaluation = evaluateRecipients(allRecipients, policy);
+      const evaluation = evaluateRecipients(allRecipients, policy, { ownAddress: options.ownAddress });
       decisions = evaluation.decisions;
       if (!evaluation.allowed) {
         reasons.push('Recipient policy denied the message');

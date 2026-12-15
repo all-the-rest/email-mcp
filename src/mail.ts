@@ -1254,6 +1254,7 @@ export class MailService {
     const config = this.account(account);
     const validated = validateMessage(message, this.config.security.send, {
       enforceRecipients: this.config.security.send.applyToDrafts,
+      ownAddress: config.smtp.auth.user,
     });
     if (!validated.allowed) {
       this.audit({
@@ -1294,7 +1295,9 @@ export class MailService {
 
   async sendMessage(account: string, message: MessageInput, dryRun = false): Promise<SendResult> {
     const config = this.account(account);
-    const validated = validateMessage(message, this.config.security.send);
+    const validated = validateMessage(message, this.config.security.send, {
+      ownAddress: config.smtp.auth.user,
+    });
     const from = config.smtp.auth.user;
     const recipients = this.allRecipients(validated);
 

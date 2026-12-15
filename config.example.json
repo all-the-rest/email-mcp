@@ -90,6 +90,7 @@
         { "regex": "^noreply@[a-z0-9-]+\\.example\\.com$" }
       ],
       "deny": ["blocked@example.com", { "domain": "evil.example" }],
+      "allowSelf": false,
       "recipientLists": {
         "team": ["alice@example.com", "bob@example.com"]
       },

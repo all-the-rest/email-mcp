@@ -47,11 +47,14 @@ const auditLines: string[] = [];
 function makeConfig(overrides: {
   allow?: Config['security']['send']['allow'];
   applyToDrafts?: boolean;
+  allowSelf?: boolean;
+  user?: string;
   allowDelete?: boolean;
   imapHost?: string;
   imapPort?: number;
   imapSecure?: boolean;
 } = {}): Config {
+  const user = overrides.user ?? 'identity@example.com';
   const directory = mkdtempSync(join(tmpdir(), 'email-mcp-mail-'));
   directories.push(directory);
   const file = join(directory, 'config.json');
@@ -64,13 +67,13 @@ function makeConfig(overrides: {
             host: overrides.imapHost ?? 'imap.example.com',
             port: overrides.imapPort ?? 993,
             secure: overrides.imapSecure ?? true,
-            auth: { method: 'password', user: 'identity@example.com', passwordEnv: 'WORK_IMAP_PASSWORD' },
+            auth: { method: 'password', user, passwordEnv: 'WORK_IMAP_PASSWORD' },
           },
           smtp: {
             host: 'smtp.example.com',
             port: 465,
             secure: true,
-            auth: { method: 'password', user: 'identity@example.com', passwordEnv: 'WORK_SMTP_PASSWORD' },
+            auth: { method: 'password', user, passwordEnv: 'WORK_SMTP_PASSWORD' },
           },
           allowDelete: overrides.allowDelete ?? false,
         },
@@ -79,6 +82,7 @@ function makeConfig(overrides: {
         send: {
           allow: overrides.allow ?? ['allowed@example.com'],
           applyToDrafts: overrides.applyToDrafts ?? true,
+          allowSelf: overrides.allowSelf ?? false,
         },
       },
     }),
@@ -321,6 +325,34 @@ describe('MailService.sendMessage', () => {
     expect(mailer.sendMail).not.toHaveBeenCalled();
   });
 
+  it('allows a dryRun to the account own address with empty allow when allowSelf is set', async () => {
+    const { service, imapFactory, smtpFactory, mailer } = makeService(makeConfig({ allow: [], allowSelf: true }));
+    const result = await service.sendMessage(
+      'work',
+      { to: ['Identity@Example.COM'], subject: 'Self', text: 'Body' },
+      true,
+    );
+    expect(result).toMatchObject({ dryRun: true, allowed: true, from: 'identity@example.com' });
+    expect(result.decisions[0]).toMatchObject({ allowed: true, reason: 'allow:self' });
+    expect(smtpFactory).not.toHaveBeenCalled();
+    expect(imapFactory).not.toHaveBeenCalled();
+    expect(mailer.sendMail).not.toHaveBeenCalled();
+  });
+
+  it('denies a dryRun to another account address when allowSelf is set but it is not the own address', async () => {
+    const { service, mailer } = makeService(
+      makeConfig({ allow: [], allowSelf: true, user: 'other@example.com' }),
+    );
+    const result = await service.sendMessage(
+      'work',
+      { to: ['identity@example.com'], subject: 'Not self', text: 'Body' },
+      true,
+    );
+    expect(result).toMatchObject({ dryRun: true, allowed: false, from: 'other@example.com' });
+    expect(result.decisions[0]).toMatchObject({ allowed: false, reason: 'deny-by-default: no allow rules configured' });
+    expect(mailer.sendMail).not.toHaveBeenCalled();
+  });
+
   it('appends a copy to the Sent folder after a successful send', async () => {
     const { service, imap } = makeService(makeConfig());
     const result = await service.sendMessage('work', message);
@@ -358,6 +390,18 @@ describe('MailService.createDraft', () => {
     const allowed = makeService(makeConfig({ allow: [], applyToDrafts: false }));
     await expect(allowed.service.createDraft('work', message)).resolves.toMatchObject({ folder: 'Drafts' });
     expect(allowed.imap.append).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows a draft to the own address with empty allow when allowSelf is set and applyToDrafts is on', async () => {
+    const { service, imap } = makeService(makeConfig({ allow: [], allowSelf: true }));
+    const result = await service.createDraft('work', {
+      to: ['identity@example.com'],
+      subject: 'Self draft',
+      text: 'Body',
+    });
+    expect(result.folder).toBe('Drafts');
+    expect(imap.append).toHaveBeenCalledTimes(1);
+    expect(result.preview.decisions[0]).toMatchObject({ allowed: true, reason: 'allow:self' });
   });
 });
 
