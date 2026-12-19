@@ -1,7 +1,7 @@
 {
   "name": "@all-the.rest/email-mcp",
-  "version": "0.2.2",
-  "description": "stdio-MCP-Server für beliebige IMAP-/SMTP-Postfächer mit Deny-by-default-Empfängerpolicy",
+  "version": "0.3.0",
+  "description": "MCP-Server für beliebige IMAP-/SMTP-Postfächer (stdio, optional Streamable HTTP) mit Deny-by-default-Empfängerpolicy",
   "type": "module",
   "bin": {
     "email-mcp": "dist/index.js"

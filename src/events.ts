@@ -31,7 +31,10 @@
  * Defaults: poll every 5 s, heartbeat grant 15 s (client suggestion
  * clamped to 1–60 s), IMAP error backoff doubling from the poll interval
  * up to 30 s (plus up to 50% jitter), at most MAX_EVENT_STREAMS concurrent
- * streams per server process.
+ * streams per server instance. In HTTP mode registerEvents runs once per
+ * session (or per stateless request), so the cap is per instance there,
+ * not per process; HTTP sessions without an open stream are in turn
+ * bounded by the session idle timeout.
  */
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -56,7 +59,7 @@ export const DEFAULT_HEARTBEAT_MS = 15_000;
 export const MIN_HEARTBEAT_MS = 1_000;
 export const MAX_HEARTBEAT_MS = 60_000;
 export const MAX_ERROR_BACKOFF_MS = 30_000;
-/** Hard cap on concurrent events/stream subscriptions per server process. */
+/** Hard cap on concurrent events/stream subscriptions per server instance. */
 export const MAX_EVENT_STREAMS = 16;
 
 export interface EventMailSource {

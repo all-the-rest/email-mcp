@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/all-the-rest/email-mcp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/all-the-rest/email-mcp/actions/workflows/ci.yml)
 
-Ein **stdio-MCP-Server** für beliebige IMAP-/SMTP-Postfächer. Er bietet MCP-Tools zum Auflisten von Konten und Ordnern, Suchen und Lesen von Nachrichten, Erstellen von Entwürfen sowie Senden, Markieren, Verschieben und Löschen von Nachrichten.
+Ein **MCP-Server** (Standard-Transport: **stdio**, optional Streamable HTTP) für beliebige IMAP-/SMTP-Postfächer. Er bietet MCP-Tools zum Auflisten von Konten und Ordnern, Suchen und Lesen von Nachrichten, Erstellen von Entwürfen sowie Senden, Markieren, Verschieben und Löschen von Nachrichten.
 
 **Sicherheitsmodell: Deny-by-default beim Senden.** Ohne explizite Allowlist wird nichts versendet. Deny-Regeln gewinnen immer. Secrets stehen niemals in der Konfigurationsdatei und niemals im Repository, sondern nur als Umgebungsvariablen aus einem Secret-Store.
 
-Das Paket ist veröffentlicht als `@all-the.rest/email-mcp@0.2.2` und wird über `npx -y @all-the.rest/email-mcp` installiert. Diese Anleitung beschreibt die **Nutzung** des Pakets; ein Publish wird hier nicht ausgeführt.
+Das Paket ist veröffentlicht als `@all-the.rest/email-mcp@0.3.0` und wird über `npx -y @all-the.rest/email-mcp` installiert. Diese Anleitung beschreibt die **Nutzung** des Pakets; ein Publish wird hier nicht ausgeführt.
 
 ## Installation
 
@@ -22,7 +22,7 @@ Zum manuellen Ausprobieren (ohne Client) kann die Konfiguration über die Umgebu
 EMAIL_MCP_CONFIG=/pfad/zu/config.json npx -y @all-the.rest/email-mcp
 ```
 
-Der Server kommuniziert ausschließlich über **stdin/stdout** (MCP stdio). Alle Logs und Audit-Zeilen gehen nach **stderr** und stören damit das Protokoll nicht.
+Der Server spricht standardmäßig **MCP über stdin/stdout** (stdio). Optional ist derselbe Server als **Streamable HTTP** nutzbar (siehe [HTTP-Transport](#http-transport-optional)). Alle Logs und Audit-Zeilen gehen nach **stderr** und stören damit das Protokoll nicht.
 
 ## Schnellstart
 
@@ -96,6 +96,13 @@ Die wichtigsten Felder im Überblick; vollständige Beispiele stehen in [`config
 | `security.send.applyToDrafts` | Empfängerpolicy auch auf `create_draft` anwenden (Default: `true`) |
 | `security.send.allowSelf` | Zusätzlich die eigene Konto-Adresse (`smtp.auth.user` des sendenden Kontos) erlauben – Shortcut obendrauf, ersetzt die Whitelist nicht; `deny` gewinnt auch hier (Default: `false`) |
 | `EMAIL_MCP_CONFIG` | Pfad zur Config-Datei (Default: `~/.config/email-mcp/config.json`) |
+| `EMAIL_MCP_TRANSPORT` | Transport: `stdio` (Default) oder `http` (siehe [HTTP-Transport](#http-transport-optional)) |
+| `EMAIL_MCP_HTTP_HOST` | HTTP-Bind-Adresse (Default `127.0.0.1`) |
+| `EMAIL_MCP_HTTP_PORT` | HTTP-Port, im HTTP-Modus **Pflicht** (1–65535) |
+| `EMAIL_MCP_HTTP_PATH` | MCP-Endpunkt im HTTP-Modus (Default `/mcp`) |
+| `EMAIL_MCP_HTTP_TOKEN` | Bearer-Token für den HTTP-Modus (**Pflicht**, nur aus der Umgebung) |
+| `EMAIL_MCP_HTTP_SESSION_TIMEOUT_MS` | Idle-Timeout einer HTTP-Session in ms (Default 30 Minuten, max. `2147483647`) |
+| `EMAIL_MCP_HTTP_MAX_BODY_BYTES` | Maximale Größe eines HTTP-POST-Bodys in Bytes (Default 16 MiB) |
 | `EMAIL_MCP_DEBUG` | `1` aktiviert zusätzliche Startmeldungen auf stderr |
 | `EMAIL_MCP_AUDIT_LOG` | Audit-Ausgabe auf stderr abschalten mit `false` (Default: an) |
 
@@ -135,9 +142,56 @@ Beispiel 2 – nur intern senden (Interne Adressen/Domains):
 
 Interne Adressen inklusive der eigenen sind erlaubt, Externe werden per Deny-by-default abgelehnt; `deny` schlägt weiterhin alles.
 
+## HTTP-Transport (optional)
+
+Standard bleibt **stdio** (`EMAIL_MCP_TRANSPORT` unset oder `stdio`). Für entfernte
+MCP-Clients kann derselbe Server als **Streamable HTTP** laufen:
+
+```sh
+EMAIL_MCP_TRANSPORT=http \
+EMAIL_MCP_HTTP_PORT=8080 \
+EMAIL_MCP_HTTP_TOKEN="$(op read 'op://Private/Email MCP/http-token')" \
+EMAIL_MCP_CONFIG=/etc/email-mcp/config.json \
+npx -y @all-the.rest/email-mcp
+```
+
+Der Client verbindet sich dann mit `http://127.0.0.1:8080/mcp` (bzw. dem
+konfigurierten Pfad) und sendet bei jeder Anfrage
+`Authorization: Bearer <token>`.
+
+| Variable | Bedeutung |
+| --- | --- |
+| `EMAIL_MCP_TRANSPORT` | `stdio` (Default) oder `http`; jeder andere Wert bricht den Start mit einer Konfigurationsfehlermeldung ab. |
+| `EMAIL_MCP_HTTP_HOST` | Bind-Adresse (Default `127.0.0.1`). |
+| `EMAIL_MCP_HTTP_PORT` | **Pflicht** im HTTP-Modus, ganze Zahl 1–65535. |
+| `EMAIL_MCP_HTTP_PATH` | MCP-Endpunkt (Default `/mcp`); muss mit `/` beginnen, ohne Query/Fragment, ohne Whitespace/Steuerzeichen und darf nicht `/healthz` sein. |
+| `EMAIL_MCP_HTTP_TOKEN` | **Pflicht**, nicht-leeres Bearer-Token ohne Whitespace/Steuerzeichen. Ausschließlich aus Umgebung/Secret-Store – niemals in `config.json` schreiben. |
+| `EMAIL_MCP_HTTP_SESSION_TIMEOUT_MS` | Idle-Timeout einer Session in ms (Default 30 Minuten = `1800000`, Maximum `2147483647`); offene Event-Streams gelten nicht als idle. |
+| `EMAIL_MCP_HTTP_MAX_BODY_BYTES` | Maximale Größe eines HTTP-POST-Bodys in Bytes (Default 16 MiB = `16777216`). |
+
+- Jede Anfrage an den MCP-Pfad benötigt den Bearer-Token. Fehlt er, ist das Schema
+  ein anderes oder stimmt der Token nicht, antwortet der Server mit `401` **ohne
+  Body, ohne Details und ohne Token-Echo**. Der Token wird nie geloggt.
+- `GET /healthz` ist ohne Authentifizierung erreichbar und antwortet exakt mit
+  `{"status":"ok"}` (für Container-/Proxy-Healthchecks); andere Methoden dort: `405`.
+- Der Request-Body-Cap (`EMAIL_MCP_HTTP_MAX_BODY_BYTES`, Default 16 MiB) begrenzt
+  JSON-POSTs, zu große Bodys werden mit `413` abgelehnt. Anhänge werden als
+  Base64 übertragen und blähen den Body um etwa 4/3 auf: Der Cap sollte daher
+  mindestens `4/3 ×` des größten erlaubten Anhangs (`maxAttachmentBytes` in der
+  Send-Policy) abdecken, sonst scheitern große Anhänge im HTTP-Modus an `413`.
+- Es gibt **kein OAuth** und **keine TLS-Terminierung** durch den Server: Für
+  Zugriff über ein Netz gehört er hinter einen Reverse Proxy mit TLS oder in ein
+  internes Docker-Netz.
+- Docker/Netzwerk: `EMAIL_MCP_HTTP_HOST=0.0.0.0` nur in einem Container auf einem
+  internen Netz binden – nie öffentlich exponieren; der Bearer-Token ist die
+  einzige Zugangsschranke.
+- Sessions entstehen nur durch einen klassischen `initialize`-Handshake; moderne
+  Clients ohne `initialize` werden pro Anfrage stateless bedient. Ungenutzte
+  Sessions werden nach dem Idle-Timeout abgeräumt, ein `DELETE` beendet sie sofort.
+
 ## Client-Konfiguration
 
-Alle Clients starten denselben stdio-Befehl: `npx -y @all-the.rest/email-mcp`. Die Secret-Werte werden über `env` injiziert, nicht in der Config-Datei gespeichert.
+Alle **stdio**-Clients starten denselben Befehl: `npx -y @all-the.rest/email-mcp`. Die Secret-Werte werden über `env` injiziert, nicht in der Config-Datei gespeichert. HTTP-Clients konfigurieren stattdessen die Server-URL (z. B. `http://127.0.0.1:8080/mcp`) und senden den Bearer-Token aus [HTTP-Transport](#http-transport-optional).
 
 ### Claude Desktop
 
@@ -296,7 +350,7 @@ Es gilt dieselbe Empfängerpolicy wie bei `create_draft`: Solange `security.send
 
 > **Beta:** MCP Events (`io.modelcontextprotocol/events`) ist eine Beta-Erweiterung des MCP-Protokolls für Revision `2026-07-28`. Sie kann sich ohne Kompatibilitätsgarantie ändern. Benötigt wird ein Client mit Events-Push-Support (z. B. OpenCode). Ältere Clients sind nicht betroffen: Wer weder `server/discover` nutzt noch mit exakt `2026-07-28` initialisiert, läuft wie bisher über die Legacy-Initialisierung (`2025-11-25`) nur mit den Tools (der Modern-Pfad ist zusätzlich zum Discover auch über eine exakte `2026-07-28`-Initialisierung erreichbar).
 
-Der Server kann einen Client über **neue eingehende Nachrichten** informieren, statt nur auf Abruf zu antworten. Es gibt genau einen Event-Typ, `email.received`, mit ausschließlich Push-Zustellung (`push`, keine Poll-/Webhook-Zustellung). Der Client öffnet pro Subscription einen langlebigen `events/stream`-Request; der Server sendet `notifications/events/active`, dann pro Treffer `notifications/events/event`, bei Leerlauf `notifications/events/heartbeat` und bei vorübergehenden IMAP-Fehlern `notifications/events/error` (der Stream bleibt offen). Der stdio-Prozess muss dafür durchgehend laufen – er ist die Verbindung, über die gepusht wird.
+Der Server kann einen Client über **neue eingehende Nachrichten** informieren, statt nur auf Abruf zu antworten. Es gibt genau einen Event-Typ, `email.received`, mit ausschließlich Push-Zustellung (`push`, keine Poll-/Webhook-Zustellung). Der Client öffnet pro Subscription einen langlebigen `events/stream`-Request; der Server sendet `notifications/events/active`, dann pro Treffer `notifications/events/event`, bei Leerlauf `notifications/events/heartbeat` und bei vorübergehenden IMAP-Fehlern `notifications/events/error` (der Stream bleibt offen). Der Serverprozess muss dafür durchgehend laufen (stdio oder HTTP) – er ist die Verbindung, über die gepusht wird.
 
 ### OpenCode konfigurieren
 
@@ -328,7 +382,7 @@ OpenCode sondiert laut Client-Code per Default automatisch (`"protocol": "auto"`
 
 Ungültige Argumente (u. a. unbekanntes Konto oder unbekannte Schlüssel) werden mit einem JSON-RPC-`InvalidParams`-Fehler (`-32602`) abgelehnt; es wird kein Stream geöffnet. Existiert das Postfach nicht, schlägt die Subscription beim Öffnen ebenfalls sofort mit `InvalidParams` fehl; tritt ein solcher Fehler erst während eines laufenden Streams auf, wird er als `events/error` gemeldet und der Stream bleibt offen.
 
-Pro Serverprozess sind höchstens **16 gleichzeitige** `events/stream`-Subscriptions erlaubt (ebenso höchstens 16 `subscriptions/listen`); darüber hinausgehende Anfragen werden sofort mit `InvalidParams` (`-32602`) abgelehnt, ohne einen Stream zu öffnen.
+Pro Server-Instanz sind höchstens **16 gleichzeitige** `events/stream`-Subscriptions erlaubt (ebenso höchstens 16 `subscriptions/listen`); darüber hinausgehende Anfragen werden sofort mit `InvalidParams` (`-32602`) abgelehnt, ohne einen Stream zu öffnen. Im stdio-Modus ist die Instanz der Prozess; im HTTP-Modus läuft `registerEvents` je Session (bzw. je stateless Anfrage), das Limit gilt dort also pro Session – die Zahl der Sessions wird durch das Idle-Timeout begrenzt.
 
 ### Startposition, Cursor, Truncation
 
@@ -396,9 +450,9 @@ Der Assistent darf `send_message` **ohne** `dryRun` erst nach deiner ausdrückli
 
 ## Limitierungen
 
-- **Kein HTTP-Transport und keine Server-Authentifizierung** – bewusst, nur stdio. Zugriffsschutz erfolgt über den lokalen Client und dessen Permissions.
+- **Stdio ist der Standard, HTTP ist optional** – im HTTP-Modus schützt ein statischer Bearer-Token den MCP-Pfad; es gibt kein OAuth und keine TLS-Terminierung durch den Server (Reverse Proxy davor). Ohne HTTP bleibt der Zugriffsschutz beim lokalen Client und dessen Permissions.
 - OAuth2-Zugriffs- und Refresh-Tokens müssen vom Secret-Store kommen und dort gepflegt werden. Der Server refreshed Tokens über `tokenUrl`, speichert sie aber nur im Arbeitsspeicher (mit Ablaufzeit).
-- Anhänge werden beim Senden aus Base64 im Speicher dekodiert; es gibt keine Stream-Grenze jenseits der konfigurierten `maxAttachmentBytes`.
+- Anhänge werden beim Senden aus Base64 im Speicher dekodiert; es gibt keine Stream-Grenze jenseits der konfigurierten `maxAttachmentBytes` (im HTTP-Modus zusätzlich begrenzt durch `EMAIL_MCP_HTTP_MAX_BODY_BYTES`, siehe [HTTP-Transport](#http-transport-optional)).
 - `UIDPLUS` muss vom Server explizit gemeldet werden; auf IMAP4rev2-Servern, die es nur implizit unterstützen, wird `delete_message` aus Sicherheitsgründen verweigert.
 - `read_message` gibt keine Attachment-Inhalte zurück, nur Metadaten.
 
