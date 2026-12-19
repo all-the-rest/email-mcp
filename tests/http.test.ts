@@ -165,6 +165,8 @@ describe('HTTP transport', () => {
     const names = tools.map((tool) => tool.name);
     expect(names).toContain('list_accounts');
     expect(names).toContain('list_mailboxes');
+    expect(names).toContain('get_message_metadata');
+    expect(names).toContain('get_attachments');
 
     const accounts = await client.callTool({ name: 'list_accounts', arguments: {} });
     expect(accounts.isError).not.toBe(true);

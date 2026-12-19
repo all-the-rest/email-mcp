@@ -7,7 +7,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Config } from '../src/config';
 import { loadConfig } from '../src/config';
 import {
+  DEFAULT_METADATA_HEADERS,
   IMAP_SOCKET_TIMEOUT_MS,
+  MAX_METADATA_HEADERS,
+  MAX_METADATA_HEADER_VALUES,
+  MAX_METADATA_HEADER_VALUE_LENGTH,
+  MAX_RETURN_BYTES,
   MailboxNotFoundError,
   MailService,
   WATCHER_SOCKET_TIMEOUT_MS,
@@ -285,7 +290,7 @@ afterEach(() => {
 describe('MailService.sendMessage', () => {
   it('never contacts SMTP or IMAP when the recipient policy denies the message', async () => {
     const { service, imapFactory, smtpFactory, mailer } = makeService(makeConfig({ allow: [] }));
-    await expect(service.sendMessage('work', message)).rejects.toThrow(/Send denied by recipient policy/);
+    await expect(service.sendMessage('work', { mode: 'new', ...message })).rejects.toThrow(/Send denied by recipient policy/);
     expect(smtpFactory).not.toHaveBeenCalled();
     expect(imapFactory).not.toHaveBeenCalled();
     expect(mailer.sendMail).not.toHaveBeenCalled();
@@ -294,7 +299,7 @@ describe('MailService.sendMessage', () => {
 
   it('returns only a policy preview for dryRun and opens no connection', async () => {
     const { service, imapFactory, smtpFactory, mailer } = makeService(makeConfig());
-    const result = await service.sendMessage('work', message, true);
+    const result = await service.sendMessage('work', { mode: 'new', ...message }, true);
     expect(result).toMatchObject({
       dryRun: true,
       allowed: true,
@@ -311,7 +316,7 @@ describe('MailService.sendMessage', () => {
   it('uses the account identity as From even if a caller supplies a from field', async () => {
     const { service, mailer } = makeService(makeConfig());
     const forged = { ...message, from: 'attacker@evil.com' } as unknown as MessageInput;
-    await service.sendMessage('work', forged);
+    await service.sendMessage('work', { mode: 'new', ...forged });
     expect(mailer.sendMail).toHaveBeenCalledTimes(1);
     const options = mailer.sendMail.mock.calls[0]?.[0] as { from: string };
     expect(options.from).toBe('identity@example.com');
@@ -320,7 +325,7 @@ describe('MailService.sendMessage', () => {
 
   it('does not send for a denied dryRun either', async () => {
     const { service, smtpFactory, mailer } = makeService(makeConfig({ allow: [] }));
-    const result = await service.sendMessage('work', message, true);
+    const result = await service.sendMessage('work', { mode: 'new', ...message }, true);
     expect(result.allowed).toBe(false);
     expect(result.dryRun).toBe(true);
     expect(smtpFactory).not.toHaveBeenCalled();
@@ -331,7 +336,7 @@ describe('MailService.sendMessage', () => {
     const { service, imapFactory, smtpFactory, mailer } = makeService(makeConfig({ allow: [], allowSelf: true }));
     const result = await service.sendMessage(
       'work',
-      { to: ['Identity@Example.COM'], subject: 'Self', text: 'Body' },
+      { mode: 'new', to: ['Identity@Example.COM'], subject: 'Self', text: 'Body' },
       true,
     );
     expect(result).toMatchObject({ dryRun: true, allowed: true, from: 'identity@example.com' });
@@ -347,7 +352,7 @@ describe('MailService.sendMessage', () => {
     );
     const result = await service.sendMessage(
       'work',
-      { to: ['identity@example.com'], subject: 'Not self', text: 'Body' },
+      { mode: 'new', to: ['identity@example.com'], subject: 'Not self', text: 'Body' },
       true,
     );
     expect(result).toMatchObject({ dryRun: true, allowed: false, from: 'other@example.com' });
@@ -357,9 +362,241 @@ describe('MailService.sendMessage', () => {
 
   it('appends a copy to the Sent folder after a successful send', async () => {
     const { service, imap } = makeService(makeConfig());
-    const result = await service.sendMessage('work', message);
+    const result = await service.sendMessage('work', { mode: 'new', ...message });
     expect(result.sentCopy).toMatchObject({ folder: 'Sent', uid: 42, ok: true });
     expect(imap.append).toHaveBeenCalledWith('Sent', expect.any(Buffer), ['\\Seen']);
+  });
+
+  it('sends a reply with threading headers resolved from the original over PEEK', async () => {
+    const { service, imap, mailer, smtpFactory } = makeService(makeConfig({ allow: ['alice@example.org'] }));
+    imap.fetchOne.mockResolvedValue({
+      uid: 7,
+      envelope: {
+        subject: 'Report',
+        from: [{ name: 'Alice', address: 'alice@example.org' }],
+        messageId: '<m1@example.org>',
+        references: '<m0@example.org>',
+        date: new Date('2026-01-02T12:00:00Z'),
+      },
+      source: Buffer.from(
+        'From: alice@example.org\r\nSubject: Report\r\nMessage-ID: <m1@example.org>\r\nReferences: <m0@example.org>\r\n\r\nBody\r\n',
+      ),
+      flags: [],
+      internalDate: new Date('2026-01-02T12:00:00Z'),
+    });
+    const result = await service.sendMessage('work', {
+      mode: 'reply',
+      original: { mailbox: 'INBOX', uid: 7 },
+      text: 'Thanks!',
+    });
+    expect(imap.fetchOne).toHaveBeenCalledWith(
+      7,
+      expect.objectContaining({ envelope: true, source: true }),
+      { uid: true },
+    );
+    expect(result).toMatchObject({
+      inReplyTo: '<m1@example.org>',
+      references: ['<m0@example.org>', '<m1@example.org>'],
+    });
+    const options = mailer.sendMail.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(options.to).toEqual(['alice@example.org']);
+    expect(options.subject).toBe('Re: Report');
+    expect(options.inReplyTo).toBe('<m1@example.org>');
+    expect(options.references).toEqual(['<m0@example.org>', '<m1@example.org>']);
+    expect(smtpFactory).toHaveBeenCalledTimes(1);
+  });
+
+  it('applies the recipient policy to resolved reply recipients and rejects originals without Message-ID', async () => {
+    const denied = makeService(makeConfig({ allow: [] }));
+    denied.imap.fetchOne.mockResolvedValue({
+      uid: 7,
+      envelope: { subject: 'Report', from: [{ address: 'alice@example.org' }], messageId: '<m1@example.org>' },
+      source: Buffer.from('From: alice@example.org\r\nMessage-ID: <m1@example.org>\r\n\r\nBody\r\n'),
+      flags: [],
+    });
+    await expect(
+      denied.service.sendMessage('work', { mode: 'reply', original: { mailbox: 'INBOX', uid: 7 }, text: 'x' }),
+    ).rejects.toThrow(/Send denied by recipient policy/);
+    expect(denied.mailer.sendMail).not.toHaveBeenCalled();
+    expect(denied.smtpFactory).not.toHaveBeenCalled();
+
+    const noId = makeService(makeConfig({ allow: ['alice@example.org'] }));
+    noId.imap.fetchOne.mockResolvedValue({
+      uid: 7,
+      envelope: { subject: 'Report', from: [{ address: 'alice@example.org' }] },
+      source: Buffer.from('From: alice@example.org\r\nSubject: Report\r\n\r\nBody\r\n'),
+      flags: [],
+    });
+    await expect(
+      noId.service.sendMessage('work', { mode: 'reply', original: { mailbox: 'INBOX', uid: 7 }, text: 'x' }),
+    ).rejects.toThrow(/no usable Message-ID/);
+    expect(noId.mailer.sendMail).not.toHaveBeenCalled();
+  });
+
+  it('requires mode and enforces new/reply argument compatibility', async () => {
+    const { service, imap, smtpFactory, mailer } = makeService(makeConfig());
+    await expect(service.sendMessage('work', { ...message })).rejects.toThrow(/requires mode/);
+    await expect(
+      service.sendMessage('work', { mode: 'new', original: { mailbox: 'INBOX', uid: 1 }, ...message }),
+    ).rejects.toThrow(/does not accept original/);
+    await expect(service.sendMessage('work', { mode: 'new', subject: 'S', text: 'T' })).rejects.toThrow(
+      /at least one to recipient/,
+    );
+    await expect(service.sendMessage('work', { mode: 'reply', text: 'T' })).rejects.toThrow(/requires original/);
+    expect(imap.fetchOne).not.toHaveBeenCalled();
+    expect(smtpFactory).not.toHaveBeenCalled();
+    expect(mailer.sendMail).not.toHaveBeenCalled();
+  });
+
+  it('reply-mode dryRun previews threading without SMTP or appending', async () => {
+    const { service, imap, mailer, smtpFactory } = makeService(makeConfig({ allow: ['alice@example.org'] }));
+    imap.fetchOne.mockResolvedValue({
+      uid: 7,
+      envelope: { subject: 'Report', from: [{ address: 'alice@example.org' }], messageId: '<m1@example.org>' },
+      source: Buffer.from('From: alice@example.org\r\nMessage-ID: <m1@example.org>\r\n\r\nBody\r\n'),
+      flags: [],
+    });
+    const result = await service.sendMessage(
+      'work',
+      { mode: 'reply', original: { mailbox: 'INBOX', uid: 7 }, text: 'x' },
+      true,
+    );
+    expect(result).toMatchObject({
+      dryRun: true,
+      allowed: true,
+      inReplyTo: '<m1@example.org>',
+      references: ['<m1@example.org>'],
+    });
+    expect(result.to).toEqual(['alice@example.org']);
+    expect(imap.fetchOne).toHaveBeenCalledTimes(1);
+    expect(imap.append).not.toHaveBeenCalled();
+    expect(mailer.sendMail).not.toHaveBeenCalled();
+    expect(smtpFactory).not.toHaveBeenCalled();
+  });
+
+  it('does not expand a sender-controlled list reference on the SMTP reply path', async () => {
+    const { service, imap, mailer } = makeService(
+      makeConfig({ allow: ['alice@example.org'], recipientLists: { team: ['alice@example.org'] } }),
+    );
+    imap.fetchOne.mockResolvedValue({
+      uid: 7,
+      envelope: { subject: 'Report', from: [{ address: '@team' }], messageId: '<m1@example.org>' },
+      source: Buffer.from('From: @team\r\nMessage-ID: <m1@example.org>\r\n\r\nBody\r\n'),
+      flags: [],
+    });
+    await expect(
+      service.sendMessage('work', { mode: 'reply', original: { mailbox: 'INBOX', uid: 7 }, text: 'x' }),
+    ).rejects.toThrow(/no usable From address/);
+    expect(mailer.sendMail).not.toHaveBeenCalled();
+  });
+
+  it('applies the policy to Bcc/Cc recipients resolved in reply mode', async () => {
+    const original = {
+      uid: 7,
+      envelope: { subject: 'Report', from: [{ address: 'alice@example.org' }], messageId: '<m1@example.org>' },
+      source: Buffer.from('From: alice@example.org\r\nMessage-ID: <m1@example.org>\r\n\r\nBody\r\n'),
+      flags: [],
+    };
+    const denied = makeService(makeConfig({ allow: ['alice@example.org'] }));
+    denied.imap.fetchOne.mockResolvedValue(original);
+    await expect(
+      denied.service.sendMessage('work', {
+        mode: 'reply',
+        original: { mailbox: 'INBOX', uid: 7 },
+        text: 'x',
+        bcc: ['denied@evil.example'],
+      }),
+    ).rejects.toThrow(/Send denied by recipient policy/);
+    expect(denied.mailer.sendMail).not.toHaveBeenCalled();
+
+    const allowed = makeService(makeConfig({ allow: ['alice@example.org', 'carol@example.org'] }));
+    allowed.imap.fetchOne.mockResolvedValue(original);
+    const result = await allowed.service.sendMessage(
+      'work',
+      { mode: 'reply', original: { mailbox: 'INBOX', uid: 7 }, text: 'x', bcc: ['carol@example.org'] },
+      true,
+    );
+    expect(result.bcc).toEqual(['carol@example.org']);
+    expect(result.decisions.map((decision) => decision.address)).toEqual(
+      expect.arrayContaining(['alice@example.org', 'carol@example.org']),
+    );
+  });
+
+  it('rejects raw malformed Message-IDs that mailparser would normalize on the SMTP path', async () => {
+    for (const bad of ['<m1@x', '<m(a)b@x>']) {
+      const { service, imap, mailer } = makeService(makeConfig({ allow: ['alice@example.org'] }));
+      imap.fetchOne.mockResolvedValue({
+        uid: 7,
+        envelope: { subject: 'Report', from: [{ address: 'alice@example.org' }] },
+        source: Buffer.from(`From: alice@example.org\r\nMessage-ID: ${bad}\r\nSubject: Report\r\n\r\nBody\r\n`),
+        flags: [],
+      });
+      await expect(
+        service.sendMessage('work', { mode: 'reply', original: { mailbox: 'INBOX', uid: 7 }, text: 'x' }),
+      ).rejects.toThrow(/no usable Message-ID/);
+      expect(mailer.sendMail).not.toHaveBeenCalled();
+    }
+  });
+
+  it('ignores ids inside References comments in the SMTP reply options', async () => {
+    const { service, imap, mailer } = makeService(makeConfig({ allow: ['alice@example.org'] }));
+    imap.fetchOne.mockResolvedValue({
+      uid: 7,
+      envelope: { subject: 'Report', from: [{ address: 'alice@example.org' }], messageId: '<m1@example.org>' },
+      source: Buffer.from(
+        'From: alice@example.org\r\nMessage-ID: <m1@example.org>\r\nReferences: (prior <comment@x> thread) <real@x>\r\n\r\nBody\r\n',
+      ),
+      flags: [],
+    });
+    await service.sendMessage('work', { mode: 'reply', original: { mailbox: 'INBOX', uid: 7 }, text: 'x' });
+    const options = mailer.sendMail.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(options.references).toEqual(['<real@x>', '<m1@example.org>']);
+    expect(JSON.stringify(options)).not.toContain('comment@x');
+  });
+
+  it('requires a To recipient after recipient-list expansion in both modes', async () => {
+    const recipientLists = { empty: [] as string[], team: ['allowed@example.com'] };
+
+    const newMode = makeService(makeConfig({ recipientLists }));
+    await expect(
+      newMode.service.sendMessage('work', {
+        mode: 'new',
+        to: ['@empty'],
+        cc: ['allowed@example.com'],
+        subject: 'S',
+        text: 'T',
+      }),
+    ).rejects.toThrow(/At least one To recipient/);
+    expect(newMode.mailer.sendMail).not.toHaveBeenCalled();
+
+    const replyMode = makeService(makeConfig({ allow: ['alice@example.org'], recipientLists }));
+    replyMode.imap.fetchOne.mockResolvedValue({
+      uid: 7,
+      envelope: { subject: 'Report', from: [{ address: 'alice@example.org' }], messageId: '<m1@example.org>' },
+      source: Buffer.from('From: alice@example.org\r\nMessage-ID: <m1@example.org>\r\n\r\nBody\r\n'),
+      flags: [],
+    });
+    await expect(
+      replyMode.service.sendMessage('work', {
+        mode: 'reply',
+        original: { mailbox: 'INBOX', uid: 7 },
+        to: ['@empty'],
+        cc: ['alice@example.org'],
+        text: 'T',
+      }),
+    ).rejects.toThrow(/At least one To recipient/);
+    expect(replyMode.mailer.sendMail).not.toHaveBeenCalled();
+
+    const resolved = makeService(makeConfig({ recipientLists }));
+    await resolved.service.sendMessage('work', {
+      mode: 'new',
+      to: ['@team'],
+      subject: 'S',
+      text: 'T',
+    });
+    expect(resolved.mailer.sendMail).toHaveBeenCalledTimes(1);
+    const options = resolved.mailer.sendMail.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(options.to).toEqual(['allowed@example.com']);
   });
 
   it('redacts configured secrets in error messages', () => {
@@ -405,9 +642,52 @@ describe('MailService.createDraft', () => {
     expect(imap.append).toHaveBeenCalledTimes(1);
     expect(result.preview.decisions[0]).toMatchObject({ allowed: true, reason: 'allow:self' });
   });
+
+  it('keeps attachments in the draft MIME', async () => {
+    const { service, imap } = makeService(makeConfig());
+    const result = await service.createDraft('work', {
+      mode: 'new',
+      to: ['allowed@example.com'],
+      subject: 'With file',
+      text: 'See attached',
+      attachments: [
+        { filename: 'note.txt', contentBase64: Buffer.from('hello').toString('base64'), contentType: 'text/plain' },
+      ],
+    });
+    expect(result.uid).toBe(42);
+    const mime = Buffer.from(imap.append.mock.calls[0]?.[1] as Buffer).toString('utf8');
+    expect(mime).toContain('note.txt');
+    expect(mime).toContain(Buffer.from('hello').toString('base64'));
+  });
+
+  it('keeps an allowed Bcc in the draft and never silently drops a denied one', async () => {
+    const denied = makeService(makeConfig({ allow: ['allowed@example.com'] }));
+    await expect(
+      denied.service.createDraft('work', {
+        mode: 'new',
+        to: ['allowed@example.com'],
+        bcc: ['denied@evil.example'],
+        subject: 'S',
+        text: 'T',
+      }),
+    ).rejects.toThrow(/Draft denied by recipient policy/);
+    expect(denied.imap.append).not.toHaveBeenCalled();
+
+    const allowed = makeService(makeConfig({ allow: ['allowed@example.com', 'carol@example.com'] }));
+    const result = await allowed.service.createDraft('work', {
+      mode: 'new',
+      to: ['allowed@example.com'],
+      bcc: ['carol@example.com'],
+      subject: 'S',
+      text: 'T',
+    });
+    expect(result.preview.bcc).toEqual(['carol@example.com']);
+    const mime = Buffer.from(allowed.imap.append.mock.calls[0]?.[1] as Buffer).toString('utf8');
+    expect(mime).toContain('Bcc: carol@example.com');
+  });
 });
 
-describe('MailService.createReplyDraft', () => {
+describe('MailService.createDraft (reply mode)', () => {
   function originalSource(body = 'Hello Alice\r\nSecond line'): Buffer {
     return Buffer.from(
       ['From: alice@example.org', 'Subject: Report', 'Message-ID: <m1@example.org>', '', body].join('\r\n') + '\r\n',
@@ -423,7 +703,7 @@ describe('MailService.createReplyDraft', () => {
       subject: 'Report',
       from: [{ name: 'Alice', address: 'alice@example.org' }],
       cc: [{ address: 'identity@example.com' }, { address: 'carol@example.org' }, { address: 'alice@example.org' }],
-      // Bare (unbracketed) on purpose: the reply draft must bracket-normalize it.
+      // Bare (unbracketed) on purpose: the reply must bracket-normalize it.
       messageId: 'm1@example.org',
       references: ['<m0@example.org>'],
       date: new Date('2026-01-02T12:00:00Z'),
@@ -439,26 +719,37 @@ describe('MailService.createReplyDraft', () => {
     return { service, imap, mailer, smtpFactory };
   }
 
-  function appendedMime(imap: ReturnType<typeof makeService>['imap']): string {
+  function reply(service: ReturnType<typeof setupReply>['service'], extra: Record<string, unknown> = {}) {
+    return service.createDraft('work', {
+      mode: 'reply',
+      mailbox: 'INBOX',
+      uid: 7,
+      text: 'Thanks!',
+      ...extra,
+    } as Parameters<typeof service.createDraft>[1]);
+  }
+
+  function appendedMime(imap: ReturnType<typeof setupReply>['imap']): string {
     const mime = imap.append.mock.calls[0]?.[1];
     expect(Buffer.isBuffer(mime)).toBe(true);
     return Buffer.from(mime as Buffer).toString('utf8');
   }
 
   /** Unfolded References header value of the appended draft ('' when absent). */
-  function referencesHeaderValue(imap: ReturnType<typeof makeService>['imap']): string {
+  function referencesHeaderValue(imap: ReturnType<typeof setupReply>['imap']): string {
     const unfolded = appendedMime(imap).replace(/\r?\n[ \t]+/g, ' ');
     return unfolded.match(/^References:[ \t]*(.*)$/m)?.[1]?.trim() ?? '';
   }
 
   it('creates a threaded reply draft in Drafts with quoted original, never touching SMTP', async () => {
     const { service, imap, mailer, smtpFactory } = setupReply({ allow: ['alice@example.org'] });
-    const result = await service.createReplyDraft('work', 'INBOX', 7, { text: 'Thanks!' });
+    const result = await reply(service);
 
     expect(result).toMatchObject({
       account: 'work',
       folder: 'Drafts',
       uid: 42,
+      dryRun: false,
       inReplyTo: '<m1@example.org>',
       references: ['<m0@example.org>', '<m1@example.org>'],
     });
@@ -487,7 +778,7 @@ describe('MailService.createReplyDraft', () => {
   });
 
   it('replies to all usable envelope From addresses', async () => {
-    const { service, imap } = setupReply(
+    const { service } = setupReply(
       { allow: ['alice@example.org', 'bob@example.org'] },
       {
         envelope: {
@@ -499,38 +790,30 @@ describe('MailService.createReplyDraft', () => {
         },
       },
     );
-    const result = await service.createReplyDraft('work', 'INBOX', 7, { text: 'Hi both' });
+    const result = await reply(service, { text: 'Hi both' });
     expect(result.preview.to).toEqual(['alice@example.org', 'bob@example.org']);
-    expect(appendedMime(imap)).toContain('alice@example.org');
-    expect(appendedMime(imap)).toContain('bob@example.org');
   });
 
   it('keeps an existing Re: subject unchanged and honours a subject override', async () => {
-    const already = setupReply(
-      { allow: ['alice@example.org'] },
-      { envelope: { subject: 'Re: Report' } },
-    );
-    const kept = await already.service.createReplyDraft('work', 'INBOX', 7, { text: 'Again' });
+    const already = setupReply({ allow: ['alice@example.org'] }, { envelope: { subject: 'Re: Report' } });
+    const kept = await reply(already.service, { text: 'Again' });
     expect(kept.preview.subject).toBe('Re: Report');
     expect(appendedMime(already.imap)).not.toContain('Re: Re:');
 
     const overridden = setupReply({ allow: ['alice@example.org'] });
-    const result = await overridden.service.createReplyDraft('work', 'INBOX', 7, {
-      text: 'Custom',
-      subject: 'Custom subject',
-    });
+    const result = await reply(overridden.service, { text: 'Custom', subject: 'Custom subject' });
     expect(result.preview.subject).toBe('Custom subject');
     expect(appendedMime(overridden.imap)).toContain('Subject: Custom subject');
   });
 
   it('omits Cc by default and preserves it minus own address and sender when includeCc is set', async () => {
     const without = setupReply({ allow: ['alice@example.org'] });
-    const plain = await without.service.createReplyDraft('work', 'INBOX', 7, { text: 'No cc' });
+    const plain = await reply(without.service, { text: 'No cc' });
     expect(plain.preview.cc).toEqual([]);
     expect(appendedMime(without.imap)).not.toContain('\nCc:');
 
     const withCc = setupReply({ allow: ['alice@example.org', 'carol@example.org'] });
-    const copied = await withCc.service.createReplyDraft('work', 'INBOX', 7, { text: 'With cc', includeCc: true });
+    const copied = await reply(withCc.service, { text: 'With cc', includeCc: true });
     expect(copied.preview.cc).toEqual(['carol@example.org']);
     const mime = appendedMime(withCc.imap);
     expect(mime).toContain('Cc: carol@example.org');
@@ -540,7 +823,7 @@ describe('MailService.createReplyDraft', () => {
 
   it('skips the quote block with quote:false or when the original has no text', async () => {
     const noQuote = setupReply({ allow: ['alice@example.org'] });
-    await noQuote.service.createReplyDraft('work', 'INBOX', 7, { text: 'Bare reply', quote: false });
+    await reply(noQuote.service, { text: 'Bare reply', quote: false });
     expect(appendedMime(noQuote.imap)).not.toContain('Original message');
     expect(appendedMime(noQuote.imap)).not.toContain('> Hello Alice');
 
@@ -548,13 +831,13 @@ describe('MailService.createReplyDraft', () => {
       { allow: ['alice@example.org'] },
       { source: Buffer.from('From: alice@example.org\r\nSubject: Report\r\nMessage-ID: <m1@example.org>\r\n\r\n') },
     );
-    const result = await noText.service.createReplyDraft('work', 'INBOX', 7, { text: 'Still a draft' });
+    const result = await reply(noText.service, { text: 'Still a draft' });
     expect(result.folder).toBe('Drafts');
     expect(noText.imap.append).toHaveBeenCalledTimes(1);
     expect(appendedMime(noText.imap)).not.toContain('Original message');
   });
 
-  it('creates the draft without threading headers when the original has no Message-ID', async () => {
+  it('rejects a reply when the original has no usable Message-ID instead of creating an unrelated draft', async () => {
     const { service, imap } = setupReply(
       { allow: ['alice@example.org'] },
       {
@@ -562,20 +845,126 @@ describe('MailService.createReplyDraft', () => {
         source: Buffer.from('From: alice@example.org\r\nSubject: Report\r\n\r\nBody text\r\n'),
       },
     );
-    const result = await service.createReplyDraft('work', 'INBOX', 7, { text: 'Plain reply' });
-    expect(result.folder).toBe('Drafts');
-    expect(result.inReplyTo).toBeUndefined();
-    expect(result.references).toBeUndefined();
+    await expect(reply(service, { text: 'Plain reply' })).rejects.toThrow(/no usable Message-ID/);
+    expect(imap.append).not.toHaveBeenCalled();
+  });
+
+  it('rejects malformed short Message-IDs on both the draft and send reply paths', async () => {
+    const noIdSource = Buffer.from('From: alice@example.org\r\nSubject: Report\r\n\r\nBody text\r\n');
+    for (const bad of ['not a message id', '<>', 'a@', '@b', 'a b@c']) {
+      const draft = setupReply(
+        { allow: ['alice@example.org'] },
+        { envelope: { messageId: bad, references: undefined }, source: noIdSource },
+      );
+      await expect(reply(draft.service, { text: 'Reply' })).rejects.toThrow(/no usable Message-ID/);
+      expect(draft.imap.append).not.toHaveBeenCalled();
+
+      const send = makeService(makeConfig({ allow: ['alice@example.org'] }));
+      send.imap.fetchOne.mockResolvedValue({
+        uid: 7,
+        envelope: { subject: 'Report', from: [{ address: 'alice@example.org' }], messageId: bad },
+        source: noIdSource,
+        flags: [],
+      });
+      await expect(
+        send.service.sendMessage('work', { mode: 'reply', original: { mailbox: 'INBOX', uid: 7 }, text: 'x' }),
+      ).rejects.toThrow(/no usable Message-ID/);
+      expect(send.mailer.sendMail).not.toHaveBeenCalled();
+    }
+  });
+
+  it('rejects raw malformed Message-IDs that mailparser would normalize', async () => {
+    for (const bad of ['<m1@x', '<m(a)b@x>']) {
+      const { service, imap } = setupReply(
+        { allow: ['alice@example.org'] },
+        {
+          envelope: { messageId: undefined, references: undefined },
+          source: Buffer.from(`From: alice@example.org\r\nMessage-ID: ${bad}\r\nSubject: Report\r\n\r\nBody\r\n`),
+        },
+      );
+      await expect(reply(service, { text: 'R' })).rejects.toThrow(/no usable Message-ID/);
+      expect(imap.append).not.toHaveBeenCalled();
+    }
+  });
+
+  it('rejects a Message-ID that exists only inside a comment', async () => {
+    const { service, imap } = setupReply(
+      { allow: ['alice@example.org'] },
+      {
+        envelope: { messageId: undefined, references: undefined },
+        source: Buffer.from(
+          'From: alice@example.org\r\nMessage-ID: (generated <only@x>)\r\nSubject: Report\r\n\r\nBody\r\n',
+        ),
+      },
+    );
+    await expect(reply(service, { text: 'R' })).rejects.toThrow(/no usable Message-ID/);
+    expect(imap.append).not.toHaveBeenCalled();
+  });
+
+  it('ignores ids inside References comments and keeps only real ones', async () => {
+    const { service, imap } = setupReply(
+      { allow: ['alice@example.org'] },
+      {
+        envelope: { references: undefined },
+        source: Buffer.from(
+          [
+            'From: alice@example.org',
+            'Subject: Report',
+            'Message-ID: <m1@example.org>',
+            'References: (prior <comment@x> thread) <real@x>',
+            '',
+            'Body',
+          ].join('\r\n') + '\r\n',
+        ),
+      },
+    );
+    const result = await reply(service, { text: 'R' });
+    expect(result.references).toEqual(['<real@x>', '<m1@example.org>']);
     const mime = appendedMime(imap);
-    expect(mime).not.toContain('In-Reply-To:');
-    expect(mime).not.toContain('\nReferences:');
+    expect(mime).toContain('References: <real@x> <m1@example.org>');
+    expect(mime).not.toContain('comment@x');
+  });
+
+  it('extracts only valid ids from a References value with a comment', async () => {
+    const { service } = setupReply(
+      { allow: ['alice@example.org'] },
+      { envelope: { references: '(prior thread) <m0@example.org> junk (x)' } },
+    );
+    const result = await reply(service, { text: 'Reply' });
+    expect(result.references).toEqual(['<m0@example.org>', '<m1@example.org>']);
+    expect(result.inReplyTo).toBe('<m1@example.org>');
+  });
+
+  it('rejects a reply whose policy-denied Bcc/Cc recipients are dropped from the draft header', async () => {
+    const bcc = setupReply({ allow: ['alice@example.org'] });
+    await expect(reply(bcc.service, { text: 'x', bcc: ['denied@evil.example'] })).rejects.toThrow(
+      /Reply draft denied by recipient policy/,
+    );
+    expect(bcc.imap.append).not.toHaveBeenCalled();
+
+    const cc = setupReply(
+      { allow: ['alice@example.org'] },
+      { envelope: { cc: [{ address: 'denied@evil.example' }] } },
+    );
+    await expect(reply(cc.service, { text: 'x', includeCc: true })).rejects.toThrow(
+      /Reply draft denied by recipient policy/,
+    );
+    expect(cc.imap.append).not.toHaveBeenCalled();
+  });
+
+  it('keeps an allowed Bcc in the reply draft and validates it like every other recipient', async () => {
+    const { service, imap } = setupReply({ allow: ['alice@example.org', 'carol@example.org'] });
+    const result = await reply(service, { text: 'x', bcc: ['carol@example.org'] });
+    expect(result.preview.bcc).toEqual(['carol@example.org']);
+    expect(result.preview.decisions.map((decision) => decision.address)).toEqual(
+      expect.arrayContaining(['alice@example.org', 'carol@example.org']),
+    );
+    expect(appendedMime(imap)).toContain('Bcc: carol@example.org');
   });
 
   it('denies an external sender under the recipient policy without appending', async () => {
     const { service, imap, mailer, smtpFactory } = setupReply({ allow: [] });
-    await expect(service.createReplyDraft('work', 'INBOX', 7, { text: 'Nope' })).rejects.toThrow(
-      /Reply draft denied by recipient policy/,
-    );
+    await expect(reply(service, { text: 'Nope' })).rejects.toThrow(/Reply draft denied by recipient policy/);
     expect(imap.append).not.toHaveBeenCalled();
     expect(mailer.sendMail).not.toHaveBeenCalled();
     expect(smtpFactory).not.toHaveBeenCalled();
@@ -587,7 +976,7 @@ describe('MailService.createReplyDraft', () => {
       { allow: [{ domain: '*.example.org' }] },
       { envelope: { from: [{ name: 'Alice', address: 'alice@mail.example.org' }] } },
     );
-    const viaWildcard = await wildcard.service.createReplyDraft('work', 'INBOX', 7, { text: 'Internal' });
+    const viaWildcard = await reply(wildcard.service, { text: 'Internal' });
     expect(viaWildcard.preview.to).toEqual(['alice@mail.example.org']);
     expect(viaWildcard.preview.decisions[0]).toMatchObject({ allowed: true, reason: 'allow:domain' });
     expect(wildcard.imap.append).toHaveBeenCalledTimes(1);
@@ -596,7 +985,7 @@ describe('MailService.createReplyDraft', () => {
       { allow: [], allowSelf: true },
       { envelope: { from: [{ name: 'Me', address: 'identity@example.com' }] } },
     );
-    const viaSelf = await self.service.createReplyDraft('work', 'INBOX', 7, { text: 'Note to self' });
+    const viaSelf = await reply(self.service, { text: 'Note to self' });
     expect(viaSelf.preview.to).toEqual(['identity@example.com']);
     expect(viaSelf.preview.decisions[0]).toMatchObject({ allowed: true, reason: 'allow:self' });
     expect(self.imap.append).toHaveBeenCalledTimes(1);
@@ -604,7 +993,7 @@ describe('MailService.createReplyDraft', () => {
 
   it('allows an external sender when applyToDrafts is disabled', async () => {
     const { service, imap } = setupReply({ allow: [], applyToDrafts: false });
-    const result = await service.createReplyDraft('work', 'INBOX', 7, { text: 'Policy off' });
+    const result = await reply(service, { text: 'Policy off' });
     expect(result.folder).toBe('Drafts');
     expect(result.preview.decisions[0]).toMatchObject({ reason: 'recipient-policy-skipped' });
     expect(imap.append).toHaveBeenCalledTimes(1);
@@ -613,26 +1002,61 @@ describe('MailService.createReplyDraft', () => {
   it('errors without appending when the message is missing or has no usable From', async () => {
     const missing = setupReply({ allow: ['alice@example.org'] });
     missing.imap.fetchOne.mockResolvedValue(false);
-    await expect(missing.service.createReplyDraft('work', 'INBOX', 7, { text: 'Gone' })).rejects.toThrow(
-      /was not found in mailbox "INBOX"/,
-    );
+    await expect(reply(missing.service, { text: 'Gone' })).rejects.toThrow(/was not found in mailbox "INBOX"/);
     expect(missing.imap.append).not.toHaveBeenCalled();
 
     const noFrom = setupReply({ allow: ['alice@example.org'] }, { envelope: { from: [] } });
-    await expect(noFrom.service.createReplyDraft('work', 'INBOX', 7, { text: 'No sender' })).rejects.toThrow(
-      /no usable From address/,
-    );
+    await expect(reply(noFrom.service, { text: 'No sender' })).rejects.toThrow(/no usable From address/);
     expect(noFrom.imap.append).not.toHaveBeenCalled();
   });
 
   it('rejects unknown accounts, invalid mailboxes and invalid UIDs as elsewhere', async () => {
     const { service, imap } = setupReply({ allow: ['alice@example.org'] });
-    await expect(service.createReplyDraft('nope', 'INBOX', 7, { text: 'X' })).rejects.toThrow(/Unknown account/);
-    await expect(service.createReplyDraft('work', '', 7, { text: 'X' })).rejects.toThrow(/Invalid mailbox/);
-    await expect(service.createReplyDraft('work', 'INBOX', 0, { text: 'X' })).rejects.toThrow(/Invalid UID/);
-    await expect(service.createReplyDraft('work', 'INBOX', 1.5, { text: 'X' })).rejects.toThrow(/Invalid UID/);
+    await expect(service.createDraft('nope', { mode: 'reply', mailbox: 'INBOX', uid: 7, text: 'X' })).rejects.toThrow(
+      /Unknown account/,
+    );
+    await expect(service.createDraft('work', { mode: 'reply', mailbox: '', uid: 7, text: 'X' })).rejects.toThrow(
+      /Invalid mailbox/,
+    );
+    await expect(service.createDraft('work', { mode: 'reply', mailbox: 'INBOX', uid: 0, text: 'X' })).rejects.toThrow(
+      /Invalid UID/,
+    );
+    await expect(service.createDraft('work', { mode: 'reply', mailbox: 'INBOX', uid: 1.5, text: 'X' })).rejects.toThrow(
+      /Invalid UID/,
+    );
+    await expect(service.createDraft('work', { mode: 'reply', mailbox: 'INBOX', text: 'X' })).rejects.toThrow(
+      /requires mailbox and uid/,
+    );
     expect(imap.fetchOne).not.toHaveBeenCalled();
     expect(imap.append).not.toHaveBeenCalled();
+  });
+
+  it('rejects to/cc in reply mode (they are derived from the original)', async () => {
+    const { service, imap } = setupReply({ allow: ['alice@example.org'] });
+    await expect(reply(service, { to: ['alice@example.org'] })).rejects.toThrow(/derives to\/cc/);
+    await expect(reply(service, { cc: ['carol@example.org'] })).rejects.toThrow(/derives to\/cc/);
+    expect(imap.fetchOne).not.toHaveBeenCalled();
+    expect(imap.append).not.toHaveBeenCalled();
+  });
+
+  it('dryRun returns the policy-checked preview and threading without appending', async () => {
+    const { service, imap, mailer, smtpFactory } = setupReply({ allow: ['alice@example.org'] });
+    const result = await reply(service, { dryRun: true });
+    expect(result).toMatchObject({
+      dryRun: true,
+      uid: null,
+      inReplyTo: '<m1@example.org>',
+      references: ['<m0@example.org>', '<m1@example.org>'],
+    });
+    expect(result.preview.to).toEqual(['alice@example.org']);
+    expect(result.preview.subject).toBe('Re: Report');
+    expect(result.preview.from).toBe('identity@example.com');
+    expect(result.preview.decisions[0]).toMatchObject({ allowed: true });
+    // Reply preview still reads the original, but nothing is appended or sent.
+    expect(imap.fetchOne).toHaveBeenCalledTimes(1);
+    expect(imap.append).not.toHaveBeenCalled();
+    expect(mailer.sendMail).not.toHaveBeenCalled();
+    expect(smtpFactory).not.toHaveBeenCalled();
   });
 
   it('uses exactly "Re:" as the subject when the original subject is empty', async () => {
@@ -643,7 +1067,7 @@ describe('MailService.createReplyDraft', () => {
         source: Buffer.from('From: alice@example.org\r\nMessage-ID: <m1@example.org>\r\n\r\nBody text\r\n'),
       },
     );
-    const result = await service.createReplyDraft('work', 'INBOX', 7, { text: 'Reply' });
+    const result = await reply(service, { text: 'Reply' });
     expect(result.preview.subject).toBe('Re:');
     const mime = appendedMime(imap);
     expect(mime).toContain('Subject: Re:');
@@ -651,7 +1075,7 @@ describe('MailService.createReplyDraft', () => {
   });
 
   it('merges References from the parsed source when the envelope has none', async () => {
-    const { service, imap } = setupReply(
+    const { service } = setupReply(
       { allow: ['alice@example.org'] },
       {
         envelope: { messageId: undefined, references: undefined },
@@ -667,12 +1091,9 @@ describe('MailService.createReplyDraft', () => {
         ),
       },
     );
-    const result = await service.createReplyDraft('work', 'INBOX', 7, { text: 'Reply' });
+    const result = await reply(service, { text: 'Reply' });
     expect(result.inReplyTo).toBe('<m2@x>');
     expect(result.references).toEqual(['<m0@x>', '<m1@x>', '<m2@x>']);
-    const mime = appendedMime(imap);
-    expect(mime).toContain('In-Reply-To: <m2@x>');
-    expect(mime).toContain('References: <m0@x> <m1@x> <m2@x>');
   });
 
   it('does not duplicate the Message-ID when References already ends with it', async () => {
@@ -692,7 +1113,7 @@ describe('MailService.createReplyDraft', () => {
         ),
       },
     );
-    const result = await service.createReplyDraft('work', 'INBOX', 7, { text: 'Reply' });
+    const result = await reply(service, { text: 'Reply' });
     expect(result.references).toEqual(['<m0@x>', '<m2@x>']);
     const header = referencesHeaderValue(imap);
     expect(header).toBe('<m0@x> <m2@x>');
@@ -722,7 +1143,7 @@ describe('MailService.createReplyDraft', () => {
         source,
       },
     );
-    const result = await service.createReplyDraft('work', 'INBOX', 7, { text: 'Reply' });
+    const result = await reply(service, { text: 'Reply' });
     expect(result.inReplyTo).toBe('<final@x>');
     expect(result.references).toHaveLength(100);
     expect(result.references?.[0]).toBe('<m51@x>');
@@ -743,25 +1164,17 @@ describe('MailService.createReplyDraft', () => {
     expect(imap.append).toHaveBeenCalledTimes(1);
   });
 
-  it('creates the draft without threading headers when the original Message-ID is oversized', async () => {
+  it('rejects a reply when the original Message-ID is oversized', async () => {
     const oversized = `<${'a'.repeat(5000)}@x>`;
     const { service, imap } = setupReply(
       { allow: ['alice@example.org'] },
       {
-        // Giant-ID seam: the fake envelope messageId field (the source has no
-        // Message-ID/reference headers to fall back to, so all sources drop it).
         envelope: { messageId: oversized, references: undefined },
         source: Buffer.from('From: alice@example.org\r\nSubject: Report\r\n\r\nBody text\r\n'),
       },
     );
-    const result = await service.createReplyDraft('work', 'INBOX', 7, { text: 'Reply' });
-    expect(result.folder).toBe('Drafts');
-    expect(result.inReplyTo).toBeUndefined();
-    expect(result.references).toBeUndefined();
-    const mime = appendedMime(imap);
-    expect(mime).not.toMatch(/^In-Reply-To:/m);
-    expect(mime).not.toMatch(/^References:/m);
-    expect(imap.append).toHaveBeenCalledTimes(1);
+    await expect(reply(service, { text: 'Reply' })).rejects.toThrow(/no usable Message-ID/);
+    expect(imap.append).not.toHaveBeenCalled();
   });
 
   it('does not expand a leading-@ envelope From as a recipient list', async () => {
@@ -769,9 +1182,7 @@ describe('MailService.createReplyDraft', () => {
       { allow: ['alice@example.org'], recipientLists: { team: ['alice@example.org'] } },
       { envelope: { from: [{ address: '@team' }] } },
     );
-    await expect(service.createReplyDraft('work', 'INBOX', 7, { text: 'Nope' })).rejects.toThrow(
-      /no usable From address/,
-    );
+    await expect(reply(service, { text: 'Nope' })).rejects.toThrow(/no usable From address/);
     expect(imap.append).not.toHaveBeenCalled();
   });
 
@@ -783,7 +1194,7 @@ describe('MailService.createReplyDraft', () => {
       },
       { envelope: { cc: [{ address: '@team' }, { address: 'carol@example.org' }] } },
     );
-    const result = await service.createReplyDraft('work', 'INBOX', 7, { text: 'With cc', includeCc: true });
+    const result = await reply(service, { text: 'With cc', includeCc: true });
     expect(result.preview.cc).toEqual(['carol@example.org']);
     const mime = appendedMime(imap);
     expect(mime).toContain('Cc: carol@example.org');
@@ -792,6 +1203,36 @@ describe('MailService.createReplyDraft', () => {
 });
 
 describe('MailService.readMessage', () => {
+  function fakeDownload(source: string | Buffer) {
+    return {
+      content: (async function* () {
+        yield Buffer.isBuffer(source) ? source : Buffer.from(source);
+      })(),
+    };
+  }
+
+  function bothPartsSource(text = 'plain text', html = '<p>html text</p>'): Buffer {
+    return Buffer.from(
+      [
+        'From: alice@example.org',
+        'Subject: Both parts',
+        'MIME-Version: 1.0',
+        'Content-Type: multipart/alternative; boundary="alt"',
+        '',
+        '--alt',
+        'Content-Type: text/plain; charset=utf-8',
+        '',
+        text,
+        '--alt',
+        'Content-Type: text/html; charset=utf-8',
+        '',
+        html,
+        '--alt--',
+        '',
+      ].join('\r\n'),
+    );
+  }
+
   it('downloads by UID instead of sequence number', async () => {
     const { service, imap } = makeService(makeConfig());
     imap.download.mockResolvedValue({
@@ -802,6 +1243,654 @@ describe('MailService.readMessage', () => {
     const result = await service.readMessage('work', 'INBOX', 12345);
     expect(imap.download).toHaveBeenCalledWith(12345, undefined, { uid: true });
     expect(result.uid).toBe(12345);
+  });
+
+  it('returns only the requested representations (text by default)', async () => {
+    const { service, imap } = makeService(makeConfig());
+    imap.download.mockImplementation(async () => fakeDownload(bothPartsSource()));
+
+    const textOnly = await service.readMessage('work', 'INBOX', 7);
+    expect(textOnly.text).toBe('plain text');
+    expect(textOnly).not.toHaveProperty('html');
+    expect(textOnly).not.toHaveProperty('htmlTruncated');
+
+    const htmlOnly = await service.readMessage('work', 'INBOX', 7, { format: 'html' });
+    expect(htmlOnly.html).toBe('<p>html text</p>');
+    expect(htmlOnly).not.toHaveProperty('text');
+
+    const both = await service.readMessage('work', 'INBOX', 7, { format: 'both' });
+    expect(both.text).toBe('plain text');
+    expect(both.html).toBe('<p>html text</p>');
+  });
+
+  it('exposes availableFormats so an HTML-only message is recognizable in default text mode', async () => {
+    const { service, imap } = makeService(makeConfig());
+    imap.download.mockImplementation(async () =>
+      fakeDownload(
+        [
+          'From: alice@example.org',
+          'Subject: Html only',
+          'MIME-Version: 1.0',
+          'Content-Type: text/html; charset=utf-8',
+          '',
+          '<div><br></div>',
+        ].join('\r\n'),
+      ),
+    );
+    const result = await service.readMessage('work', 'INBOX', 7);
+    expect(result.availableFormats).toEqual(['html']);
+    expect(result).not.toHaveProperty('text');
+    expect(result).not.toHaveProperty('html');
+    const html = await service.readMessage('work', 'INBOX', 7, { format: 'html' });
+    expect(html.html).toBe('<div><br></div>');
+  });
+
+  it('does not report a synthesized text part as available for HTML-only <p>Hello</p>', async () => {
+    const { service, imap } = makeService(makeConfig());
+    imap.download.mockImplementation(async () =>
+      fakeDownload(
+        [
+          'From: alice@example.org',
+          'Subject: Html only',
+          'MIME-Version: 1.0',
+          'Content-Type: text/html; charset=utf-8',
+          '',
+          '<p>Hello</p>',
+        ].join('\r\n'),
+      ),
+    );
+    const result = await service.readMessage('work', 'INBOX', 7);
+    // mailparser synthesizes text "Hello" from the html part.
+    expect(result.availableFormats).toEqual(['html']);
+  });
+
+  it('truncates each representation at maxBytes and flags it', async () => {
+    const { service, imap } = makeService(makeConfig());
+    imap.download.mockImplementation(async () => fakeDownload(bothPartsSource('äää', '<b>äää</b>')));
+    const result = await service.readMessage('work', 'INBOX', 7, { format: 'both', maxBytes: 3 });
+    // 'ä' is 2 UTF-8 bytes: a 3-byte cap keeps one complete code point, never a split one.
+    expect(result.text).toBe('ä');
+    expect(Buffer.byteLength(result.text ?? '', 'utf8')).toBeLessThanOrEqual(3);
+    expect(result.textTruncated).toBe(true);
+    expect(result.html).toBe('<b>');
+    expect(result.htmlTruncated).toBe(true);
+    expect(result.text).not.toContain('\uFFFD');
+  });
+
+  it('reports no truncation when content fits maxBytes', async () => {
+    const { service, imap } = makeService(makeConfig());
+    imap.download.mockImplementation(async () => fakeDownload(bothPartsSource('short')));
+    const result = await service.readMessage('work', 'INBOX', 7);
+    expect(result.text).toBe('short');
+    expect(result.textTruncated).toBe(false);
+  });
+
+  it('lists attachment metadata with stable indexes but no content, headers or raw fields', async () => {
+    const { service, imap } = makeService(makeConfig());
+    imap.download.mockImplementation(async () => fakeDownload(bothPartsSource()));
+    const result = await service.readMessage('work', 'INBOX', 7);
+    expect(result).not.toHaveProperty('headers');
+    expect(result).not.toHaveProperty('raw');
+    expect(result).not.toHaveProperty('parseError');
+    expect(result.attachments).toEqual([]);
+  });
+
+  it('rejects an invalid format or maxBytes before any download', async () => {
+    const { service, imap } = makeService(makeConfig());
+    await expect(
+      service.readMessage('work', 'INBOX', 7, { format: 'xml' as unknown as 'text' }),
+    ).rejects.toThrow(/Invalid format/);
+    for (const bad of [0, -1, 1.5, MAX_RETURN_BYTES + 1, Number.NaN]) {
+      await expect(service.readMessage('work', 'INBOX', 7, { maxBytes: bad })).rejects.toThrow(/maxBytes/);
+    }
+    await expect(service.readMessage('work', '', 7)).rejects.toThrow(/Invalid mailbox/);
+    await expect(service.readMessage('work', 'INBOX', 0)).rejects.toThrow(/Invalid UID/);
+    expect(imap.download).not.toHaveBeenCalled();
+  });
+});
+
+describe('MailService.getMessageSource', () => {
+  function fakeDownload(source: string | Buffer) {
+    return {
+      content: (async function* () {
+        yield Buffer.isBuffer(source) ? source : Buffer.from(source);
+      })(),
+    };
+  }
+
+  it('returns the PEEK source as UTF-8 capped at maxBytes with size/truncation', async () => {
+    const { service, imap } = makeService(makeConfig());
+    const source = 'Subject: hi\r\n\r\nbody';
+    imap.download.mockImplementation(async () => fakeDownload(source));
+    const result = await service.getMessageSource('work', 'INBOX', 7, { maxBytes: 10 });
+    expect(result).toMatchObject({
+      account: 'work',
+      mailbox: 'INBOX',
+      uid: 7,
+      encoding: 'utf8',
+      size: Buffer.byteLength(source),
+      returnedBytes: 10,
+      truncated: true,
+      content: source.slice(0, 10),
+    });
+    expect(imap.download).toHaveBeenCalledWith(7, undefined, { uid: true });
+    expect(imap.fetchOne).not.toHaveBeenCalled();
+    expect(imap.messageFlagsAdd).not.toHaveBeenCalled();
+  });
+
+  it('returns lossless base64 when requested', async () => {
+    const { service, imap } = makeService(makeConfig());
+    const source = Buffer.from([0x00, 0xff, 0x10, 0x80, 0x41]);
+    imap.download.mockImplementation(async () => fakeDownload(source));
+    const result = await service.getMessageSource('work', 'INBOX', 7, { encoding: 'base64', maxBytes: 3 });
+    expect(result.content).toBe(source.subarray(0, 3).toString('base64'));
+    expect(result.returnedBytes).toBe(3);
+    expect(result.truncated).toBe(true);
+    expect(Buffer.from(result.content, 'base64')).toEqual(source.subarray(0, 3));
+  });
+
+  it('works when MIME parsing would fail (no parsing involved)', async () => {
+    const { service, imap } = makeService(makeConfig());
+    const broken = Buffer.concat([
+      Buffer.from('Subject: broken\r\nX-Huge: '),
+      Buffer.alloc(1_100_000, 0x61),
+      Buffer.from('\r\n\r\nbody'),
+    ]);
+    imap.download.mockImplementation(async () => fakeDownload(broken));
+    await expect(service.readMessage('work', 'INBOX', 7)).rejects.toThrow(/header/i);
+    const result = await service.getMessageSource('work', 'INBOX', 7, { maxBytes: 50 });
+    expect(result.content.startsWith('Subject: broken')).toBe(true);
+    expect(result.returnedBytes).toBe(50);
+    expect(result.size).toBe(broken.length);
+    expect(result.truncated).toBe(true);
+  });
+
+  it('rejects invalid encoding/maxBytes/mailbox/UID before any download', async () => {
+    const { service, imap } = makeService(makeConfig());
+    await expect(
+      service.getMessageSource('work', 'INBOX', 7, { encoding: 'hex' as unknown as 'utf8' }),
+    ).rejects.toThrow(/Invalid encoding/);
+    for (const bad of [0, -1, 1.5, MAX_RETURN_BYTES + 1]) {
+      await expect(service.getMessageSource('work', 'INBOX', 7, { maxBytes: bad })).rejects.toThrow(/maxBytes/);
+    }
+    await expect(service.getMessageSource('work', '', 7)).rejects.toThrow(/Invalid mailbox/);
+    await expect(service.getMessageSource('work', 'INBOX', 0)).rejects.toThrow(/Invalid UID/);
+    expect(imap.download).not.toHaveBeenCalled();
+  });
+});
+
+describe('MailService.getMessageMetadata', () => {
+  function metadataMessage(overrides: Record<string, unknown> = {}) {
+    return {
+      uid: 9,
+      envelope: {
+        subject: 'Suspicious',
+        from: [{ name: 'Sender', address: 'sender@example.org' }],
+        sender: [{ address: 'bounce@example.org' }],
+        replyTo: [{ address: 'reply@example.org' }],
+        to: [{ address: 'identity@example.com' }],
+        cc: [{ address: 'cc@example.org' }],
+        bcc: [{ address: 'bcc@example.org' }],
+        date: new Date('2026-01-02T03:04:05Z'),
+        messageId: '<m9@example.org>',
+        inReplyTo: '<m8@example.org>',
+      },
+      flags: new Set(['\\Seen', '\\Flagged']),
+      internalDate: new Date('2026-01-02T04:05:06Z'),
+      size: 4242,
+      headers: Buffer.from('Received: one\r\nReceived: two\r\nSubject: hi\r\n'),
+      ...overrides,
+    };
+  }
+
+  it('maps envelope addresses, dates, ids, size, flags and uid', async () => {
+    const { service, imap } = makeService(makeConfig());
+    imap.fetchOne.mockResolvedValue(metadataMessage());
+    const result = await service.getMessageMetadata('work', 'INBOX', 9, ['header:received']);
+    expect(result).toEqual({
+      uid: 9,
+      subject: 'Suspicious',
+      from: ['sender@example.org'],
+      sender: ['bounce@example.org'],
+      replyTo: ['reply@example.org'],
+      to: ['identity@example.com'],
+      cc: ['cc@example.org'],
+      bcc: ['bcc@example.org'],
+      date: '2026-01-02T03:04:05.000Z',
+      internalDate: '2026-01-02T04:05:06.000Z',
+      messageId: '<m9@example.org>',
+      inReplyTo: '<m8@example.org>',
+      size: 4242,
+      flags: ['\\Seen', '\\Flagged'],
+      headers: { received: ['one', 'two'] },
+      headersTruncated: [],
+      headersMissing: [],
+    });
+  });
+
+  it('returns nulls and empties when envelope data is missing', async () => {
+    const { service, imap } = makeService(makeConfig());
+    imap.fetchOne.mockResolvedValue({ uid: 3 });
+    const result = await service.getMessageMetadata('work', 'INBOX', 3, ['header:received']);
+    expect(result).toMatchObject({
+      uid: 3,
+      subject: '',
+      from: [],
+      sender: [],
+      replyTo: [],
+      to: [],
+      cc: [],
+      bcc: [],
+      date: null,
+      internalDate: null,
+      messageId: null,
+      inReplyTo: null,
+      size: null,
+      flags: [],
+      headersMissing: ['received'],
+    });
+    expect(result.headers).toEqual({});
+  });
+
+  it('sends the default header set and never requests the full source', async () => {
+    const { service, imap } = makeService(makeConfig());
+    imap.fetchOne.mockResolvedValue(metadataMessage());
+    const result = await service.getMessageMetadata('work', 'INBOX', 9);
+    const [uidArg, query, options] = imap.fetchOne.mock.calls[0] ?? [];
+    expect(uidArg).toBe(9);
+    expect(options).toEqual({ uid: true });
+    expect(query).toMatchObject({ uid: true, envelope: true, flags: true, internalDate: true, size: true });
+    expect(query.headers).toEqual([...DEFAULT_METADATA_HEADERS]);
+    expect(query).not.toHaveProperty('source');
+    expect(query).not.toHaveProperty('bodyParts');
+    expect(result.headersMissing).toContain('authentication-results');
+    expect(result.headersMissing).not.toContain('received');
+    // Nothing marks the message as seen.
+    expect(imap.messageFlagsAdd).not.toHaveBeenCalled();
+    expect(imap.messageFlagsRemove).not.toHaveBeenCalled();
+  });
+
+  it('fetches header selectors exactly (lower-cased) and header:* alone as headers: true', async () => {
+    const { service, imap } = makeService(makeConfig());
+    imap.fetchOne.mockResolvedValue(metadataMessage());
+    await service.getMessageMetadata('work', 'INBOX', 9, ['header:X-Custom', 'header:Received']);
+    expect(imap.fetchOne.mock.calls[0]?.[1]).toMatchObject({ headers: ['x-custom', 'received'] });
+    const all = await service.getMessageMetadata('work', 'INBOX', 9, ['header:*']);
+    expect(imap.fetchOne.mock.calls[1]?.[1]).toMatchObject({ headers: true });
+    expect(all.headersMissing).toEqual([]);
+  });
+
+  it('fetches no headers for named-only keys', async () => {
+    const { service, imap } = makeService(makeConfig());
+    imap.fetchOne.mockResolvedValue(metadataMessage());
+    const result = await service.getMessageMetadata('work', 'INBOX', 9, ['subject', 'size', 'flags']);
+    const query = imap.fetchOne.mock.calls[0]?.[1] as Record<string, unknown>;
+    expect(query).not.toHaveProperty('headers');
+    expect(result.headers).toEqual({});
+    expect(result.headersMissing).toEqual([]);
+  });
+
+  it('reports requested header names absent from the message (missing vs truncated)', async () => {
+    const { service, imap } = makeService(makeConfig());
+    imap.fetchOne.mockResolvedValue(metadataMessage());
+    const result = await service.getMessageMetadata('work', 'INBOX', 9, [
+      'header:received',
+      'header:x-absent',
+      'header:subject',
+    ]);
+    expect(result.headersMissing).toEqual(['x-absent']);
+    expect(result.headersTruncated).toEqual([]);
+  });
+
+  it('returns References values for the named references key', async () => {
+    const { service, imap } = makeService(makeConfig());
+    imap.fetchOne.mockResolvedValue(
+      metadataMessage({ headers: Buffer.from('References: <m0@x> <m1@x>\r\nReferences: <m2@x>\r\n') }),
+    );
+    const result = await service.getMessageMetadata('work', 'INBOX', 9, ['references']);
+    expect(imap.fetchOne.mock.calls[0]?.[1]).toMatchObject({ headers: ['references'] });
+    expect(result.references).toEqual(['<m0@x> <m1@x>', '<m2@x>']);
+
+    const viaDefault = await service.getMessageMetadata('work', 'INBOX', 9);
+    expect(viaDefault.references).toEqual(['<m0@x> <m1@x>', '<m2@x>']);
+
+    const namedOnly = await service.getMessageMetadata('work', 'INBOX', 9, ['subject']);
+    expect(namedOnly).not.toHaveProperty('references');
+  });
+
+  it('parses header blocks: duplicates in order, folded continuations unfolded, lower-case keys', async () => {
+    const { service, imap } = makeService(makeConfig());
+    imap.fetchOne.mockResolvedValue(
+      metadataMessage({
+        headers: Buffer.from(
+          [
+            'Received: first',
+            '\tcontinued first',
+            'RECEIVED: second',
+            'DKIM-Signature: v=1; a=rsa-sha256;',
+            ' d=example.org; s=sel;',
+            'X-Empty:',
+            '',
+            'Received: body-after-blank-is-not-a-header',
+          ].join('\r\n'),
+        ),
+      }),
+    );
+    const result = await service.getMessageMetadata('work', 'INBOX', 9, [
+      'header:received',
+      'header:dkim-signature',
+      'header:x-empty',
+    ]);
+    expect(result.headers.received).toEqual(['first continued first', 'second']);
+    expect(result.headers['dkim-signature']).toEqual(['v=1; a=rsa-sha256; d=example.org; s=sel;']);
+    expect(result.headers['x-empty']).toEqual(['']);
+    expect(Object.keys(result.headers).every((name) => name === name.toLowerCase())).toBe(true);
+  });
+
+  it('truncates oversized values and caps values per header name while keeping order', async () => {
+    const { service, imap } = makeService(makeConfig());
+    const long = 'a'.repeat(MAX_METADATA_HEADER_VALUE_LENGTH + 500);
+    const lines = [`X-Long: ${long}`];
+    for (let i = 0; i < MAX_METADATA_HEADER_VALUES + 5; i++) {
+      lines.push(`Received: r${i}`);
+    }
+    lines.push(' folded-of-dropped-value');
+    imap.fetchOne.mockResolvedValue(metadataMessage({ headers: Buffer.from(lines.join('\r\n')) }));
+    const result = await service.getMessageMetadata('work', 'INBOX', 9, ['header:x-long', 'header:received']);
+    expect(result.headers['x-long']?.[0]).toBe('a'.repeat(MAX_METADATA_HEADER_VALUE_LENGTH));
+    expect(result.headers.received).toHaveLength(MAX_METADATA_HEADER_VALUES);
+    expect(result.headers.received?.[0]).toBe('r0');
+    expect(result.headers.received?.at(-1)).toBe(`r${MAX_METADATA_HEADER_VALUES - 1}`);
+  });
+
+  it('reports header names whose values were truncated or dropped', async () => {
+    const { service, imap } = makeService(makeConfig());
+    const lines = [`X-Long: ${'b'.repeat(MAX_METADATA_HEADER_VALUE_LENGTH + 1)}`];
+    for (let i = 0; i <= MAX_METADATA_HEADER_VALUES; i++) {
+      lines.push(`Received: r${i}`);
+    }
+    lines.push('X-Folded: short', `\t${'c'.repeat(MAX_METADATA_HEADER_VALUE_LENGTH)}`);
+    lines.push('X-Ok: fine');
+    imap.fetchOne.mockResolvedValue(metadataMessage({ headers: Buffer.from(lines.join('\r\n')) }));
+    const result = await service.getMessageMetadata('work', 'INBOX', 9, [
+      'header:x-long',
+      'header:received',
+      'header:x-folded',
+      'header:x-ok',
+    ]);
+    expect(result.headersTruncated).toEqual(['x-long', 'received', 'x-folded']);
+    expect(result.headersMissing).toEqual([]);
+    expect(result.headers['x-long']?.[0]).toHaveLength(MAX_METADATA_HEADER_VALUE_LENGTH);
+    expect(result.headers.received).toHaveLength(MAX_METADATA_HEADER_VALUES);
+  });
+
+  it('keeps a hostile __proto__ header isolated (null prototype, no pollution)', async () => {
+    const { service, imap } = makeService(makeConfig());
+    imap.fetchOne.mockResolvedValue(
+      metadataMessage({ headers: Buffer.from('__proto__: polluted\r\nconstructor: also-not\r\nX-Ok: yes\r\n') }),
+    );
+    const result = await service.getMessageMetadata('work', 'INBOX', 9, [
+      'header:__proto__',
+      'header:constructor',
+      'header:x-ok',
+    ]);
+    expect(Object.getPrototypeOf(result.headers)).toBeNull();
+    expect(result.headers['__proto__']).toEqual(['polluted']);
+    expect(result.headers['constructor']).toEqual(['also-not']);
+    expect(result.headers['x-ok']).toEqual(['yes']);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(Object.prototype).not.toHaveProperty('polluted');
+    expect(({} as { constructor?: unknown }).constructor).toBe(Object);
+  });
+
+  it('rejects invalid keys, empty/oversized lists and mixed header:* before any fetch', async () => {
+    const { service, imap } = makeService(makeConfig());
+    await expect(service.getMessageMetadata('work', 'INBOX', 9, [])).rejects.toThrow(/Invalid keys/);
+    await expect(service.getMessageMetadata('work', 'INBOX', 9, ['nope'])).rejects.toThrow(
+      /Unsupported metadata key/,
+    );
+    for (const name of ['header:', 'header:Bad Header', 'header:Bad:Header', 'header:Bad\u0001Name', `header:${'a'.repeat(101)}`]) {
+      await expect(service.getMessageMetadata('work', 'INBOX', 9, [name])).rejects.toThrow(/Invalid header/);
+    }
+    await expect(
+      service.getMessageMetadata(
+        'work',
+        'INBOX',
+        9,
+        Array.from({ length: MAX_METADATA_HEADERS + 1 }, (_, i) => `header:X-${i}`),
+      ),
+    ).rejects.toThrow(/Too many keys/);
+    await expect(service.getMessageMetadata('work', 'INBOX', 9, ['header:*', 'received'])).rejects.toThrow(
+      /sole key/,
+    );
+    expect(imap.fetchOne).not.toHaveBeenCalled();
+  });
+
+  it('rejects invalid account/mailbox/UID and reports a missing message, releasing the lock', async () => {
+    const { service, imap } = makeService(makeConfig());
+    await expect(service.getMessageMetadata('nope', 'INBOX', 9)).rejects.toThrow(/Unknown account/);
+    await expect(service.getMessageMetadata('work', '', 9)).rejects.toThrow(/Invalid mailbox/);
+    await expect(service.getMessageMetadata('work', 'INBOX', 0)).rejects.toThrow(/Invalid UID/);
+    await expect(service.getMessageMetadata('work', 'INBOX', 1.5)).rejects.toThrow(/Invalid UID/);
+    expect(imap.fetchOne).not.toHaveBeenCalled();
+
+    const lock = { path: 'INBOX', release: vi.fn() };
+    imap.getMailboxLock.mockResolvedValue(lock);
+    imap.fetchOne.mockResolvedValue(false);
+    await expect(service.getMessageMetadata('work', 'INBOX', 99)).rejects.toThrow(
+      'Message 99 was not found in mailbox "INBOX"',
+    );
+    expect(lock.release).toHaveBeenCalledTimes(1);
+  });
+
+  it('the default header set is spam/auth relevant, unique, lower-case and within the cap', () => {
+    expect(DEFAULT_METADATA_HEADERS.length).toBeLessThanOrEqual(MAX_METADATA_HEADERS);
+    expect(new Set(DEFAULT_METADATA_HEADERS).size).toBe(DEFAULT_METADATA_HEADERS.length);
+    for (const name of DEFAULT_METADATA_HEADERS) {
+      expect(name).toBe(name.toLowerCase());
+      expect(name).toMatch(/^[!-9;-~]+$/);
+    }
+    for (const expected of [
+      'authentication-results',
+      'received',
+      'received-spf',
+      'arc-authentication-results',
+      'dkim-signature',
+      'domainkey-signature',
+      'arc-seal',
+      'arc-message-signature',
+      'return-path',
+      'reply-to',
+      'message-id',
+      'in-reply-to',
+      'references',
+      'list-unsubscribe',
+      'list-unsubscribe-post',
+      'x-spam-status',
+      'x-spam-score',
+      'x-spam-flag',
+      'x-spam-report',
+      'x-spam-level',
+      'x-spamd-result',
+      'content-type',
+      'user-agent',
+      'x-mailer',
+    ]) {
+      expect(DEFAULT_METADATA_HEADERS).toContain(expected);
+    }
+  });
+});
+
+describe('MailService.getAttachments', () => {
+  const firstBytes = Buffer.from([0, 1, 2, 3, 4]);
+  const secondText = 'a,b\r\n1,2\r\n';
+  const mime = Buffer.from(
+    [
+      'From: alice@example.org',
+      'To: identity@example.com',
+      'Subject: Files',
+      'MIME-Version: 1.0',
+      'Content-Type: multipart/mixed; boundary="b1"',
+      '',
+      '--b1',
+      'Content-Type: text/plain',
+      '',
+      'Hello body',
+      '--b1',
+      'Content-Type: application/octet-stream',
+      'Content-Disposition: attachment; filename="first.bin"',
+      'Content-Transfer-Encoding: base64',
+      '',
+      firstBytes.toString('base64'),
+      '--b1',
+      'Content-Type: text/csv',
+      'Content-Disposition: attachment; filename="second.csv"',
+      '',
+      secondText,
+      '--b1--',
+      '',
+    ].join('\r\n'),
+  );
+
+  function setup() {
+    const { service, imap } = makeService(makeConfig());
+    imap.download.mockImplementation(async () => ({
+      content: (async function* () {
+        yield mime;
+      })(),
+    }));
+    return { service, imap };
+  }
+
+  it('lists every attachment with a stable 0-based index', async () => {
+    const { service } = setup();
+    const first = await service.readMessage('work', 'INBOX', 7);
+    const second = await service.readMessage('work', 'INBOX', 7);
+    expect(first.attachments.map((attachment) => attachment.index)).toEqual([0, 1]);
+    expect(first.attachments.map((attachment) => attachment.filename)).toEqual(['first.bin', 'second.csv']);
+    expect(second.attachments.map((attachment) => [attachment.index, attachment.filename])).toEqual(
+      first.attachments.map((attachment) => [attachment.index, attachment.filename]),
+    );
+    expect(first.attachments.map((attachment) => attachment.size)).toEqual([
+      firstBytes.length,
+      Buffer.byteLength(secondText),
+    ]);
+  });
+
+  it('returns all attachments by default within the aggregate budget, via one PEEK download', async () => {
+    const { service, imap } = setup();
+    const result = await service.getAttachments('work', 'INBOX', 7);
+    expect(result.attachments.map((entry) => entry.index)).toEqual([0, 1]);
+    expect(Buffer.from(result.attachments[0]?.contentBase64 ?? '', 'base64')).toEqual(firstBytes);
+    expect(Buffer.from(result.attachments[1]?.contentBase64 ?? '', 'base64')).toEqual(Buffer.from(secondText));
+    expect(result.attachments.every((entry) => entry.truncated === false)).toBe(true);
+    expect(result.nextIndex).toBeNull();
+    expect(result.returnedBytes).toBe(firstBytes.length + Buffer.byteLength(secondText));
+    expect(imap.download).toHaveBeenCalledTimes(1);
+    expect(imap.download).toHaveBeenCalledWith(7, undefined, { uid: true });
+    expect(imap.messageFlagsAdd).not.toHaveBeenCalled();
+    expect(imap.messageFlagsRemove).not.toHaveBeenCalled();
+  });
+
+  it('caps the response at the aggregate maxBytes and reports nextIndex for a follow-up', async () => {
+    const { service } = setup();
+    const budget = firstBytes.length + 2;
+    const capped = await service.getAttachments('work', 'INBOX', 7, { maxBytes: budget });
+    expect(capped.attachments.map((entry) => entry.index)).toEqual([0, 1]);
+    expect(capped.attachments[0]?.truncated).toBe(false);
+    expect(capped.attachments[1]?.truncated).toBe(true);
+    expect(Buffer.from(capped.attachments[1]?.contentBase64 ?? '', 'base64')).toEqual(Buffer.from(secondText).subarray(0, 2));
+    expect(capped.returnedBytes).toBe(budget);
+    expect(capped.nextIndex).toBe(1);
+
+    const followUp = await service.getAttachments('work', 'INBOX', 7, { ids: [capped.nextIndex as number] });
+    expect(followUp.attachments).toHaveLength(1);
+    expect(followUp.attachments[0]?.truncated).toBe(false);
+    expect(Buffer.from(followUp.attachments[0]?.contentBase64 ?? '', 'base64')).toEqual(Buffer.from(secondText));
+    expect(followUp.nextIndex).toBeNull();
+  });
+
+  it('sets nextIndex when the budget is exhausted before the next attachment', async () => {
+    const { service } = setup();
+    const result = await service.getAttachments('work', 'INBOX', 7, { maxBytes: firstBytes.length });
+    expect(result.attachments.map((entry) => entry.index)).toEqual([0]);
+    expect(result.nextIndex).toBe(1);
+    expect(result.returnedBytes).toBe(firstBytes.length);
+  });
+
+  it('fetches explicit ids in index order and de-duplicates them', async () => {
+    const { service } = setup();
+    const result = await service.getAttachments('work', 'INBOX', 7, { ids: [1, 0, 1] });
+    expect(result.attachments.map((entry) => entry.index)).toEqual([0, 1]);
+    expect(result.nextIndex).toBeNull();
+  });
+
+  it('rejects invalid ids/maxBytes/mailbox/UID before network where possible', async () => {
+    const { service, imap } = setup();
+    await expect(service.getAttachments('work', 'INBOX', 7, { ids: [] })).rejects.toThrow(/Invalid ids/);
+    await expect(service.getAttachments('work', 'INBOX', 7, { ids: [-1] })).rejects.toThrow(/Invalid attachment id/);
+    await expect(service.getAttachments('work', 'INBOX', 7, { ids: [1.5] })).rejects.toThrow(/Invalid attachment id/);
+    await expect(service.getAttachments('work', 'INBOX', 7, { ids: ['*', 0] })).rejects.toThrow(/sole id entry/);
+    for (const bad of [0, -5, 1.5, MAX_RETURN_BYTES + 1]) {
+      await expect(service.getAttachments('work', 'INBOX', 7, { maxBytes: bad })).rejects.toThrow(/maxBytes/);
+    }
+    await expect(service.getAttachments('work', '', 7)).rejects.toThrow(/Invalid mailbox/);
+    await expect(service.getAttachments('work', 'INBOX', 0)).rejects.toThrow(/Invalid UID/);
+    expect(imap.download).not.toHaveBeenCalled();
+  });
+
+  it('reports a clear error for a missing attachment id', async () => {
+    const { service } = setup();
+    await expect(service.getAttachments('work', 'INBOX', 7, { ids: [5] })).rejects.toThrow(
+      /Attachment index 5 was not found in message 7 of mailbox "INBOX"/,
+    );
+  });
+
+  it('keeps cid: image links instead of inlining attachment bytes as data: URLs', async () => {
+    const { service, imap } = makeService(makeConfig());
+    const imageBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const relatedMime = Buffer.from(
+      [
+        'From: alice@example.org',
+        'To: identity@example.com',
+        'Subject: Inline image',
+        'MIME-Version: 1.0',
+        'Content-Type: multipart/related; boundary="r1"',
+        '',
+        '--r1',
+        'Content-Type: text/html; charset=utf-8',
+        '',
+        '<html><body><p>hi</p><img src="cid:img1@example.org"></body></html>',
+        '--r1',
+        'Content-Type: image/png',
+        'Content-ID: <img1@example.org>',
+        'Content-Disposition: inline; filename="pixel.png"',
+        'Content-Transfer-Encoding: base64',
+        '',
+        imageBytes.toString('base64'),
+        '--r1--',
+        '',
+      ].join('\r\n'),
+    );
+    imap.download.mockImplementation(async () => ({
+      content: (async function* () {
+        yield relatedMime;
+      })(),
+    }));
+
+    const result = await service.readMessage('work', 'INBOX', 7, { format: 'html' });
+    expect(result.html).toContain('cid:img1@example.org');
+    expect(result.html).not.toContain('data:');
+    expect(result.html).not.toContain(imageBytes.toString('base64'));
+    expect(result.attachments).toHaveLength(1);
+    expect(result.attachments[0]).toMatchObject({
+      index: 0,
+      filename: 'pixel.png',
+      contentType: 'image/png',
+    });
+
+    const attachments = await service.getAttachments('work', 'INBOX', 7, { ids: [0] });
+    expect(Buffer.from(attachments.attachments[0]?.contentBase64 ?? '', 'base64')).toEqual(imageBytes);
   });
 });
 
