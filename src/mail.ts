@@ -1235,7 +1235,9 @@ export class MailService {
   }
 
   private async getAccessToken(account: string, auth: AuthConfig, force = false): Promise<string> {
-    const key = `${account}:${auth.user}`;
+    // The same account can use different IMAP and SMTP OAuth clients/scopes.
+    const key = JSON.stringify([account, auth.user, auth.tokenUrl, auth.clientId,
+      auth.clientSecretEnv, auth.refreshTokenEnv, auth.scope]);
     const cached = this.tokenCache.get(key);
     if (!force && cached && cached.expiresAt > Date.now() + 30_000) {
       return cached.token;
@@ -1327,29 +1329,43 @@ export class MailService {
     let pending = this.imapClients.get(account);
     if (!pending) {
       const config = this.account(account);
-      pending = (async () => {
+      const connecting: Promise<ImapClient> = (async () => {
         const auth = await this.resolveAuth(account, config.imap.auth);
         let client: ImapClient;
         try {
           client = this.imapFactory(account, config, auth);
+          const evict = (): void => {
+            if (this.imapClients.get(account) === connecting) this.imapClients.delete(account);
+          };
+          // ImapFlow emits close when its transport ends. Its error event
+          // precedes fatal-close completion and also needs a listener.
+          client.on?.('close', evict);
+          client.on?.('error', evict);
           await client.connect();
         } catch (error) {
           this.fail(`IMAP connection failed for account "${account}"`, error);
         }
         return client;
       })();
-      this.imapClients.set(account, pending);
-      pending.catch(() => {
-        this.imapClients.delete(account);
+      pending = connecting;
+      this.imapClients.set(account, connecting);
+      connecting.catch(() => {
+        if (this.imapClients.get(account) === connecting) this.imapClients.delete(account);
       });
     }
     return pending;
   }
 
   private async mailer(account: string): Promise<Mailer> {
+    const config = this.account(account);
+    // The SMTP transport is non-pooled. Resolve renewable OAuth credentials
+    // for each send (the token cache still avoids unnecessary refresh calls).
+    // Only password transports can safely retain their original auth.
+    if (config.smtp.auth.method === 'oauth2') {
+      return this.smtpFactory(account, config, await this.resolveAuth(account, config.smtp.auth));
+    }
     let mailer = this.mailers.get(account);
     if (!mailer) {
-      const config = this.account(account);
       const auth = await this.resolveAuth(account, config.smtp.auth);
       mailer = this.smtpFactory(account, config, auth);
       this.mailers.set(account, mailer);
@@ -2536,6 +2552,12 @@ export class MailService {
         reason: this.sanitize(error),
       });
       this.fail(`Sending message via account "${account}" failed`, error);
+    } finally {
+      if (config.smtp.auth.method === 'oauth2') {
+        // Cleanup is best effort; never turn a delivered message into an
+        // apparent send failure, and never retry a potentially delivered send.
+        try { mailer.close?.(); } catch { /* ignore cleanup errors */ }
+      }
     }
 
     let sentCopy: SendResult['sentCopy'];
