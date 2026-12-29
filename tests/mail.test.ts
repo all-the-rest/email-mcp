@@ -1304,6 +1304,35 @@ describe('MailService.readMessage', () => {
     expect(result.availableFormats).toEqual(['html']);
   });
 
+  it.each([
+    {
+      name: 'nested multipart closing boundary and outer sibling',
+      source: ['MIME-Version: 1.0', 'Content-Type: multipart/alternative;',
+        ' boundary="OUTER"', '', '--OUTER', 'Content-Type: multipart/related; boundary="INNER"',
+        '', '--INNER', 'Content-Type: text/plain', '', 'plain', '--INNER--',
+        '--OUTER', 'Content-Type: text/html', '', '<p>html</p>', '--OUTER--', ''].join('\r\n'),
+      expected: ['text', 'html'],
+    },
+    {
+      name: 'plain text signature and header-like body text',
+      source: ['Content-Type: text/plain', '', 'Hi', '-- ', 'Content-Type: text/html', '', 'Bye'].join('\r\n'),
+      expected: ['text'],
+    },
+    {
+      name: 'non-matching delimiter and attachment',
+      source: ['MIME-Version: 1.0', 'Content-Type: multipart/mixed; boundary="BOUND"', '', '--BOUND',
+        'Content-Type: text/plain', '', 'plain', '--BOUNDEXTRA', 'Content-Type: text/html', '',
+        'not a MIME part', '--BOUND', 'Content-Type: text/html',
+        'Content-Disposition: attachment; filename="page.html"', '', '<p>attachment</p>', '--BOUND--', ''].join('\r\n'),
+      expected: ['text'],
+    },
+  ])('reports only real message body formats: $name', async ({ source, expected }) => {
+    const { service, imap } = makeService(makeConfig());
+    imap.download.mockImplementation(async () => fakeDownload(source));
+    const result = await service.readMessage('work', 'INBOX', 7);
+    expect(result.availableFormats).toEqual(expected);
+  });
+
   it('truncates each representation at maxBytes and flags it', async () => {
     const { service, imap } = makeService(makeConfig());
     imap.download.mockImplementation(async () => fakeDownload(bothPartsSource('äää', '<b>äää</b>')));
