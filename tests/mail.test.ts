@@ -287,6 +287,82 @@ afterEach(() => {
   }
 });
 
+describe('MailService connection lifecycle', () => {
+  it('reconnects command IMAP clients after close without evicting their replacement', async () => {
+    const clients = [makeImap(), makeImap()];
+    const handlers = clients.map(() => new Map<string, () => void>());
+    const factory = vi.fn(() => {
+      const i = factory.mock.calls.length - 1;
+      const client = clients[i]!;
+      return Object.assign(client, {
+        on: (name: string, callback: () => void) => handlers[i]!.set(name, callback),
+      }) as unknown as ImapClient;
+    });
+    const service = new MailService({
+      config: makeConfig(), env: { WORK_IMAP_PASSWORD: 'synthetic-test-password' },
+      imapFactory: factory,
+    });
+    try {
+      expect(await service.listFolders('work')).toEqual([]);
+      handlers[0]!.get('close')!();
+      await Promise.all([service.listFolders('work'), service.listFolders('work')]);
+      expect(factory).toHaveBeenCalledTimes(2);
+      handlers[0]!.get('error')!();
+      handlers[0]!.get('close')!();
+      await service.listFolders('work');
+      expect(factory).toHaveBeenCalledTimes(2);
+      expect(clients[1]!.list).toHaveBeenCalledTimes(3);
+    } finally {
+      await service.close();
+    }
+  });
+
+  it('resolves renewable SMTP OAuth on every send, retaining valid cached tokens', async () => {
+    const config = makeConfig();
+    config.accounts.work!.smtp.auth = {
+      method: 'oauth2', user: 'identity@example.com', clientId: 'fixture-client',
+      refreshTokenEnv: 'FIXTURE_REFRESH', tokenUrl: 'https://oauth.example.invalid/token',
+    };
+    const tokens: Array<string | undefined> = [];
+    const transports: ReturnType<typeof makeMailer>[] = [];
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    const refresh = vi.fn(async () => new Response(JSON.stringify({
+      access_token: `synthetic-token-${refresh.mock.calls.length}`, expires_in: 3600,
+    }), { status: 200 }));
+    const service = new MailService({
+      config,
+      env: { FIXTURE_REFRESH: 'synthetic-refresh' },
+      fetchImpl: refresh,
+      smtpFactory: (_account, _config, auth) => {
+        tokens.push(auth.accessToken);
+        const transport = makeMailer();
+        transports.push(transport);
+        return transport as unknown as Mailer;
+      },
+      imapFactory: () => { throw Error('unexpected IMAP use'); },
+      auditLog: () => undefined,
+    });
+    try {
+      await service.sendMessage('work', { mode: 'new', ...message });
+      await service.sendMessage('work', { mode: 'new', ...message });
+      expect(refresh).toHaveBeenCalledTimes(1);
+      expect(tokens).toEqual(['synthetic-token-1', 'synthetic-token-1']);
+      now.mockReturnValue(3_602_000);
+      await service.sendMessage('work', { mode: 'new', ...message });
+      expect(refresh).toHaveBeenCalledTimes(2);
+      expect(tokens).toEqual(['synthetic-token-1', 'synthetic-token-1', 'synthetic-token-2']);
+      expect(transports).toHaveLength(3);
+      for (const transport of transports) {
+        expect(transport.sendMail).toHaveBeenCalledTimes(1);
+        expect(transport.close).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      now.mockRestore();
+      await service.close();
+    }
+  });
+});
+
 describe('MailService.sendMessage', () => {
   it('never contacts SMTP or IMAP when the recipient policy denies the message', async () => {
     const { service, imapFactory, smtpFactory, mailer } = makeService(makeConfig({ allow: [] }));
