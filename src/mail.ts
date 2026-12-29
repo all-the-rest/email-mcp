@@ -690,40 +690,52 @@ function truncateUtf8(value: string, maxBytes: number): { value: string; truncat
  */
 function mimeTextFormats(source: Buffer): Array<'text' | 'html'> {
   const formats = new Set<'text' | 'html'>();
-  let inHeaders = true;
-  let sawContentType = false;
-  let pendingType: 'text' | 'html' | null = null;
-  let isAttachment = false;
-  const finishBlock = (): void => {
-    if (!isAttachment) {
-      if (!sawContentType) formats.add('text'); // MIME default is text/plain
-      else if (pendingType) formats.add(pendingType);
+  // The stack contains only open multipart containers. Delimiter lines
+  // match the declared boundary exactly (with optional transport padding).
+  const boundaries: string[] = [];
+  let headers: string[] | null = [];
+  const finishBlock = (lines: string[]): void => {
+    const unfolded = lines.join('\n').replace(/\n[\t ]+/g, ' ');
+    const type = /^content-type[\t ]*:[\t ]*([^\n]*)/im.exec(unfolded)?.[1];
+    const disposition = /^content-disposition[\t ]*:[\t ]*([^;\s]+)/im.exec(unfolded)?.[1];
+    if (disposition?.toLowerCase() === 'attachment') return;
+    const media = type?.split(';', 1)[0]?.trim().toLowerCase() ?? 'text/plain';
+    if (media === 'text/plain') formats.add('text');
+    else if (media === 'text/html') formats.add('html');
+    else if (media.startsWith('multipart/') && type) {
+      // Read parameters, including quoted strings with escaped characters.
+      // Do not match boundary-looking text inside other quoted parameters.
+      const params = /;\s*([^=;\s]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;\s]+))/g;
+      for (const match of type.matchAll(params)) {
+        if (match[1]?.toLowerCase() !== 'boundary') continue;
+        const boundary = match[2]?.replace(/\\(.)/g, '$1') ?? match[3];
+        if (boundary && boundary.length <= 70) boundaries.push(boundary);
+        break;
+      }
     }
-    sawContentType = false;
-    pendingType = null;
-    isAttachment = false;
   };
+
   for (const line of source.toString('utf8').split(/\r\n|\n|\r/)) {
-    if (inHeaders) {
-      if (line.length === 0) {
-        finishBlock();
-        inHeaders = false;
-        continue;
+    if (line.startsWith('--') && boundaries.length > 0) {
+      const delimiter = line.replace(/[\t ]+$/, '');
+      let matched = false;
+      for (let i = boundaries.length - 1; i >= 0; i--) {
+        const opening = '--' + boundaries[i]!;
+        if (delimiter !== opening && delimiter !== opening + '--') continue;
+        const closing = delimiter === opening + '--';
+        boundaries.length = closing ? i : i + 1;
+        headers = closing ? null : [];
+        matched = true;
+        break;
       }
-      const contentType = /^content-type\s*:\s*([^;\s]+)/i.exec(line);
-      if (contentType) {
-        sawContentType = true;
-        const type = contentType[1]!.toLowerCase();
-        if (type === 'text/plain') pendingType = 'text';
-        else if (type === 'text/html') pendingType = 'html';
-      } else if (/^content-disposition\s*:\s*attachment/i.test(line)) {
-        isAttachment = true;
-      }
-      continue;
+      if (matched) continue;
     }
-    if (/^--/.test(line)) {
-      if (/^--.*--\s*$/.test(line)) break; // closing boundary
-      inHeaders = true;
+    if (headers === null) continue;
+    if (line.length === 0) {
+      finishBlock(headers);
+      headers = null;
+    } else {
+      headers.push(line);
     }
   }
   return (['text', 'html'] as const).filter((format) => formats.has(format));
