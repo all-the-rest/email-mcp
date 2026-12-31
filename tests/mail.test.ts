@@ -4,6 +4,8 @@ import { createServer as createTcpServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { gen, property } from '@anomaly/tear/pbt';
+import { propTest } from '@anomaly/tear/pbt/vitest';
 import type { Config } from '../src/config';
 import { loadConfig } from '../src/config';
 import {
@@ -1421,6 +1423,63 @@ describe('MailService.readMessage', () => {
     expect(result.htmlTruncated).toBe(true);
     expect(result.text).not.toContain('\uFFFD');
   });
+
+  propTest(
+    'returns the longest complete Unicode prefix for each requested representation',
+    { maxRuns: 100 },
+    property(
+      gen.array(gen.constantFrom('a', 'ä', '中', '🙂', 'e\u0301'), { minLength: 1, maxLength: 12 }),
+      gen.int({ min: 1, max: 40 }),
+      async (characters, maxBytes) => {
+        const body = characters.join('');
+        const { service, imap } = makeService(makeConfig());
+        imap.download.mockImplementation(async () => fakeDownload(bothPartsSource(body, `<p>${body}</p>`)));
+        const full = await service.readMessage('work', 'INBOX', 7, { format: 'both' });
+        const limited = await service.readMessage('work', 'INBOX', 7, { format: 'both', maxBytes });
+        for (const [original, prefix, truncated] of [
+          [full.text, limited.text, limited.textTruncated],
+          [full.html, limited.html, limited.htmlTruncated],
+        ] as const) {
+          expect(original).toBeDefined();
+          expect(prefix).toBeDefined();
+          expect(original!.startsWith(prefix!), 'prefix').toBe(true);
+          expect(prefix, 'no-split-code-point').not.toContain('\uFFFD');
+          expect(Buffer.byteLength(prefix!), 'byte-cap').toBeLessThanOrEqual(maxBytes);
+          expect(truncated, 'truncation-flag').toBe(Buffer.byteLength(original!) > maxBytes);
+          const next = Array.from(original!.slice(prefix!.length))[0];
+          if (next !== undefined) {
+            expect(Buffer.byteLength(prefix! + next), 'maximal-complete-prefix').toBeGreaterThan(maxBytes);
+          }
+        }
+      },
+    ),
+  );
+
+  propTest(
+    'classifies generated nested MIME body representations independently of attachments',
+    { maxRuns: 100 },
+    property(
+      gen.constantFrom('text', 'html', 'both'),
+      gen.constantFrom('text/plain', 'text/html'),
+      gen.bool(),
+      gen.int({ min: 1, max: 999 }),
+      async (bodyKind, attachmentType, attachmentFirst, suffix) => {
+        const outer = `outer-${suffix}`;
+        const inner = `inner-${suffix}`;
+        const text = bodyKind !== 'html' ? [`--${inner}`, 'Content-Type: text/plain', '', 'Text body'] : [];
+        const html = bodyKind !== 'text' ? [`--${inner}`, 'Content-Type: text/html', '', '<p>HTML body</p>'] : [];
+        const body = [`--${outer}`, `Content-Type: multipart/alternative; boundary="${inner}"`, '', ...text, ...html, `--${inner}--`];
+        const attachment = [`--${outer}`, `Content-Type: ${attachmentType}`, 'Content-Disposition: attachment; filename="notes.txt"', '', 'Separate attachment'];
+        const source = ['MIME-Version: 1.0', `Content-Type: multipart/mixed; boundary="${outer}"`, '',
+          ...(attachmentFirst ? [...attachment, ...body] : [...body, ...attachment]), `--${outer}--`, ''].join('\r\n');
+        const { service, imap } = makeService(makeConfig());
+        imap.download.mockImplementation(async () => fakeDownload(source));
+        const result = await service.readMessage('work', 'INBOX', 7, { format: 'both' });
+        expect(result.availableFormats, 'actual-body-representations').toEqual(bodyKind === 'both' ? ['text', 'html'] : [bodyKind]);
+        expect(result.attachments, 'attachment-retained').toHaveLength(1);
+      },
+    ),
+  );
 
   it('reports no truncation when content fits maxBytes', async () => {
     const { service, imap } = makeService(makeConfig());
